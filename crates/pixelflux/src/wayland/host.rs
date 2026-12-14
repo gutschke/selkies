@@ -1266,7 +1266,10 @@ impl HostSession {
             .seat
             .clone()
             .ok_or("host compositor advertises no wl_seat")?;
-        if state.outputs.is_empty() {
+        // Driven directly, a headless Mutter starts with no monitor at all, and the one display
+        // is grown on a virtual monitor whose session carries the input as well.
+        let direct_only = portal::mutter_direct() && state.outputs.is_empty();
+        if state.outputs.is_empty() && !direct_only {
             return Err("host compositor has no wl_output".into());
         }
         let native_capture =
@@ -1280,7 +1283,11 @@ impl HostSession {
         } else {
             0
         };
-        let portal = if !native_capture || portal_devices != 0 {
+        let portal = if direct_only {
+            PortalSession::probe()
+                .map_err(|why| format!("host compositor has no monitor, and Mutter's API does not answer ({why})"))?;
+            None
+        } else if !native_capture || portal_devices != 0 {
             match PortalSession::probe() {
                 Ok(()) => Some(PortalCtl::spawn(!native_capture, portal_devices)),
                 Err(_) if native_capture => None,
@@ -1293,7 +1300,11 @@ impl HostSession {
         } else {
             None
         };
-        if !native_capture {
+        if direct_only {
+            println!(
+                "[HostCapture] host has no monitor; one display grows on a virtual monitor through Mutter's own ScreenCast and RemoteDesktop API."
+            );
+        } else if !native_capture {
             println!(
                 "[HostCapture] host offers no capture protocol; frames come through the xdg-desktop-portal ScreenCast."
             );
@@ -1316,7 +1327,7 @@ impl HostSession {
             None => {
                 eprintln!(
                     "[HostCapture] no zwp_virtual_keyboard_manager_v1: keyboard {}.",
-                    if portal.is_some() {
+                    if portal.is_some() || direct_only {
                         "goes through the portal by keysym"
                     } else {
                         "injection disabled"
@@ -1330,7 +1341,7 @@ impl HostSession {
             None => {
                 eprintln!(
                     "[HostCapture] no zwlr_virtual_pointer_manager_v1: pointer {}.",
-                    if portal.is_some() {
+                    if portal.is_some() || direct_only {
                         "goes through the portal"
                     } else {
                         "injection disabled"
@@ -1374,7 +1385,7 @@ impl HostSession {
                 .join(", ")
         );
 
-        let grow = portal.is_some()
+        let grow = (portal.is_some() || direct_only)
             && !native_capture
             && host_capacity(
                 names.len(),
@@ -1408,7 +1419,7 @@ impl HostSession {
             let gbm_path = gbm_path.clone();
             let alive = alive.clone();
             let portal_ctl = if grown {
-                let ctl = PortalCtl::spawn_virtual();
+                let ctl = PortalCtl::spawn_virtual(if direct_only { portal_devices } else { 0 });
                 grown_ctl = Some(ctl.clone());
                 Some(ctl)
             } else {
@@ -1481,6 +1492,11 @@ impl HostSession {
                 .map_err(|e| format!("spawn: {e}"))?;
         }
 
+        let portal = if direct_only {
+            grown_ctl.clone()
+        } else {
+            portal
+        };
         let layout = Mutex::new(std::collections::BTreeMap::new());
         let mut keyboard = HostKeyboardState::default();
         let has_keyboard =
@@ -2651,8 +2667,10 @@ impl PortalCtl {
 
     /// A controller for a grown display: its session opens on the display's first Start and
     /// closes when the display goes idle, taking its virtual monitor with it.
-    fn spawn_virtual() -> Arc<Self> {
-        Self::spawn_with(true, 0, true)
+    /// `devices` makes it the input session too, where it is the only session (`mutter_direct`
+    /// on a host with no monitor).
+    fn spawn_virtual(devices: u32) -> Arc<Self> {
+        Self::spawn_with(true, devices, true)
     }
 
     fn spawn_with(capture: bool, devices: u32, virtual_src: bool) -> Arc<Self> {
@@ -2805,7 +2823,7 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
         let cursor_mode = session_cursor_request(ctl.capture, ctl.virtual_src, paint);
         let open = |devices: u32| {
             (if ctl.virtual_src {
-                PortalSession::open_virtual(cursor_mode, token.as_deref())
+                PortalSession::open_virtual(devices, cursor_mode, token.as_deref())
             } else {
                 PortalSession::open(ctl.capture, devices, cursor_mode, token.as_deref())
             })
