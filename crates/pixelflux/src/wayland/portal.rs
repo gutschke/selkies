@@ -1058,6 +1058,14 @@ mod tests {
         Variant::Structure(st)
     }
 
+    /// Mutter numbers its cursor modes where the portal sets bits, so each bit maps to its value.
+    #[test]
+    fn a_portal_cursor_mode_reaches_mutter_as_its_own_value() {
+        assert_eq!(mutter_cursor_mode(CURSOR_HIDDEN), 0);
+        assert_eq!(mutter_cursor_mode(CURSOR_EMBEDDED), 1);
+        assert_eq!(mutter_cursor_mode(CURSOR_METADATA), 2);
+    }
+
     #[test]
     fn source_types_monitor_by_default() {
         assert_eq!(source_types_options(false), SOURCE_MONITOR);
