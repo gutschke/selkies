@@ -30,7 +30,8 @@
 //! xdg-desktop-portal-gnome forwards one, without its dialog and without a restore token: a headless
 //! GNOME Shell has no screen to show the dialog on. Only a virtual monitor is recorded, the input
 //! session and the capture are one session, and the streams are read through the user's own PipeWire
-//! socket. Mutter takes the pointer's absolute position in the stream's pixels.
+//! socket. The virtual monitor is recorded as a platform monitor (`is-platform`), as the shell
+//! needs to treat it as its screen. Mutter takes the pointer's absolute position in the stream's pixels.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -472,7 +473,7 @@ impl PortalSession {
             restore_token: None,
             rd_version: 0,
             kde: false,
-            mutter: true,
+            mutter: false,
             armed: false,
             notify_tx: OnceLock::new(),
             direct: None,
@@ -483,11 +484,12 @@ impl PortalSession {
                 Ok(this)
             }
             Err(e) => {
-                match &this.remote {
-                    Some(rd) if this.direct.is_none() => {
+                match (&this.direct, &this.remote) {
+                    (Some(_), _) => this.close().await,
+                    (None, Some(rd)) => {
                         let _ = rd.call_noreply("Stop", &()).await;
                     }
-                    _ => this.close().await,
+                    (None, None) => {}
                 }
                 Err(e)
             }
@@ -527,6 +529,7 @@ impl PortalSession {
             "cursor-mode",
             mutter_cursor_mode(self.cursor_mode),
         );
+        options.insert("is-platform", Variant::Bool(true));
         let stream: OwnedObjectPath = screencast
             .call("RecordVirtual", &(options,))
             .await

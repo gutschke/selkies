@@ -1269,6 +1269,9 @@ impl HostSession {
         // Driven directly, a headless Mutter starts with no monitor at all, and the one display
         // is grown on a virtual monitor whose session carries the input as well.
         let direct_only = portal::mutter_direct() && state.outputs.is_empty();
+        if portal::mutter_direct() && !direct_only {
+            return Err("Mutter's API is driven directly (PIXELFLUX_MUTTER_DIRECT), which serves a host with no monitor alone, and this host has one".into());
+        }
         if state.outputs.is_empty() && !direct_only {
             return Err("host compositor has no wl_output".into());
         }
@@ -1327,7 +1330,9 @@ impl HostSession {
             None => {
                 eprintln!(
                     "[HostCapture] no zwp_virtual_keyboard_manager_v1: keyboard {}.",
-                    if portal.is_some() || direct_only {
+                    if direct_only {
+                        "goes through Mutter's remote-desktop session"
+                    } else if portal.is_some() {
                         "goes through the portal by keysym"
                     } else {
                         "injection disabled"
@@ -1341,7 +1346,9 @@ impl HostSession {
             None => {
                 eprintln!(
                     "[HostCapture] no zwlr_virtual_pointer_manager_v1: pointer {}.",
-                    if portal.is_some() || direct_only {
+                    if direct_only {
+                        "goes through Mutter's remote-desktop session"
+                    } else if portal.is_some() {
                         "goes through the portal"
                     } else {
                         "injection disabled"
@@ -1393,6 +1400,9 @@ impl HostSession {
                 crate::wayland::mutterclient::available(),
                 state.scales.iter().all(|s| *s <= 1),
             ) > names.len();
+        if direct_only && !grow {
+            return Err("Mutter's API is driven directly, but no virtual monitor can grow on this host (a capture protocol is offered, or DisplayConfig does not answer)".into());
+        }
         if grow {
             println!("[HostCapture] one more display can grow on a portal virtual monitor.");
         }
@@ -1492,10 +1502,11 @@ impl HostSession {
                 .map_err(|e| format!("spawn: {e}"))?;
         }
 
-        let portal = if direct_only {
-            grown_ctl.clone()
+        // The grown display is the only output, so input pairs it with its stream as rank 0.
+        let (portal, geoms) = if direct_only {
+            (grown_ctl.clone(), vec![OutputGeom::default()])
         } else {
-            portal
+            (portal, geoms)
         };
         let layout = Mutex::new(std::collections::BTreeMap::new());
         let mut keyboard = HostKeyboardState::default();
