@@ -210,7 +210,12 @@ fn token_file(virtual_only: bool) -> &'static str {
 }
 
 /// The restore token an earlier session of the same kind saved (`token_path`), if any.
+/// None where sessions go to Mutter directly, which takes no token, so nothing under the
+/// user's state directory is read.
 pub fn saved_restore_token(virtual_only: bool) -> Option<String> {
+    if mutter_direct() {
+        return None;
+    }
     let path = token_path(virtual_only)?;
     if !sound_path(&path) {
         return None;
