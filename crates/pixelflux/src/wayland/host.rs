@@ -2017,10 +2017,24 @@ impl HostSession {
     }
 
     /// Type characters, by keysym, on the keys the host's own layout has for them, through libei;
-    /// `dropped` hears how many had none, or is let go unanswered where there is no libei.
-    pub fn type_text(&self, keysyms: Vec<u32>, dropped: std::sync::mpsc::Sender<usize>) {
+    /// `dropped` hears how many had none, or is let go unanswered where there is no libei. With
+    /// `whole`, nothing is typed where that is any.
+    pub fn type_text(
+        &self,
+        keysyms: Vec<u32>,
+        whole: bool,
+        dropped: std::sync::mpsc::Sender<usize>,
+    ) {
         if let Some(live) = self.portal_ei() {
-            live.ei.as_ref().unwrap().text(keysyms, dropped);
+            live.ei.as_ref().unwrap().text(keysyms, whole, dropped);
+        }
+    }
+
+    /// Have `done` hear once the host took in all libei input before, or let it go where there is
+    /// no libei.
+    pub fn sync_input(&self, done: std::sync::mpsc::Sender<()>) {
+        if let Some(live) = self.portal_ei() {
+            live.ei.as_ref().unwrap().sync(done);
         }
     }
 

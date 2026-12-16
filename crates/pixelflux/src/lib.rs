@@ -928,10 +928,16 @@ pub enum ThreadCommand {
     },
     /// Type characters, by keysym, on the keys the host compositor's own layout has for them,
     /// behind every key injected before; replies with how many it has none for, or hangs up where
-    /// no host session can type.
+    /// no host session can type. With `whole`, nothing is typed where that is any.
     TypeHostText {
         keysyms: Vec<u32>,
+        whole: bool,
         dropped: std::sync::mpsc::Sender<usize>,
+    },
+    /// Ack once the host compositor has taken in the input injected before this, for text that
+    /// next reaches its clients by another path; hangs up where no libei carries the input.
+    SyncHostInput {
+        done: std::sync::mpsc::Sender<()>,
     },
     /// Ack once the events of every previously queued command went out on the clients'
     /// sockets, for a caller that next reaches a client by another path (KWin's fake input).
@@ -8287,9 +8293,18 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     .unwrap_or_default();
                 let _ = reply.send((pressed, mods));
             }
-            ThreadCommand::TypeHostText { keysyms, dropped } => {
+            ThreadCommand::TypeHostText {
+                keysyms,
+                whole,
+                dropped,
+            } => {
                 if let Some(host) = &state.host {
-                    host.type_text(keysyms, dropped);
+                    host.type_text(keysyms, whole, dropped);
+                }
+            }
+            ThreadCommand::SyncHostInput { done } => {
+                if let Some(host) = &state.host {
+                    host.sync_input(done);
                 }
             }
             ThreadCommand::SyncSeat { reply } => {
@@ -9761,14 +9776,26 @@ impl Compositor {
     }
 
     /// Type characters, by keysym, on the keys the host compositor's layout has for them; how many
-    /// it has none for.
-    pub fn type_host_text(&self, keysyms: Vec<u32>) -> Result<usize, Error> {
+    /// it has none for. With `whole`, nothing is typed where that is any.
+    pub fn type_host_text(&self, keysyms: Vec<u32>, whole: bool) -> Result<usize, Error> {
         let (dropped, answer) = std::sync::mpsc::channel::<usize>();
-        self.send(ThreadCommand::TypeHostText { keysyms, dropped })
-            .map_err(|e| Error::Compositor(format!("Failed to type text: {e}")))?;
+        self.send(ThreadCommand::TypeHostText {
+            keysyms,
+            whole,
+            dropped,
+        })
+        .map_err(|e| Error::Compositor(format!("Failed to type text: {e}")))?;
         answer
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| Error::Unavailable("the host session types no text".into()))
+    }
+
+    /// Wait until the host compositor has taken in the input injected before this, at most 2 s.
+    pub fn sync_host_input(&self) {
+        let (done, wait) = std::sync::mpsc::channel();
+        if self.send(ThreadCommand::SyncHostInput { done }).is_ok() {
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+        }
     }
 
     /// Wait until the events of the input injected before this went out on the clients'
@@ -10903,14 +10930,30 @@ impl ScreenCapture {
         }
     }
 
-    /// Type characters, by keysym, into a directly driven Mutter, each on the key its active
-    /// layout has for it; how many it has none for, which are left out, since nothing Mutter
-    /// offers can type those. [`Error::Unavailable`], with nothing typed, without its EIS socket.
-    /// Blocking.
+    /// Type characters, by keysym, into a directly driven Mutter: on the keys of its active layout
+    /// where that has them all, else committed as text through the desktop's IBus, where what has
+    /// the focus takes that. Where it does not, those the layout has are typed, and how many it
+    /// has none for is returned; they are left out, since nothing Mutter offers can type them.
+    /// [`Error::Unavailable`], with nothing typed, without its EIS socket. Blocking.
     pub fn type_keysyms_mutter(&self, keysyms: &[u32]) -> Result<usize, Error> {
-        running_compositor()
-            .ok_or_else(|| Error::Unavailable("no compositor runs".into()))?
-            .type_host_text(keysyms.to_vec())
+        let host =
+            running_compositor().ok_or_else(|| Error::Unavailable("no compositor runs".into()))?;
+        if host.type_host_text(keysyms.to_vec(), true)? == 0 {
+            return Ok(0);
+        }
+        let mut left_out = 0;
+        for (text, keysyms) in crate::wayland::ibuscommit::runs(keysyms) {
+            let committed = text.is_some_and(|text| {
+                host.sync_host_input();
+                crate::wayland::ibuscommit::commit(&text)
+                    .inspect_err(|e| eprintln!("[HostCapture] Text not committed: {e}."))
+                    .is_ok()
+            });
+            if !committed {
+                left_out += host.type_host_text(keysyms.to_vec(), false)?;
+            }
+        }
+        Ok(left_out)
     }
 
     /// Scale the app compositor's `index`-th screen, so its applications draw

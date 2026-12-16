@@ -85,10 +85,15 @@ enum Cmd {
         pressed: bool,
     },
     /// Characters, by keysym, to type on the compositor's own layout; answered with how many of
-    /// them that layout has no key for, which are left out.
+    /// them that layout has no key for, which are left out, or, with `whole`, leave all out.
     Text {
         keysyms: Vec<u32>,
+        whole: bool,
         dropped: std::sync::mpsc::Sender<usize>,
+    },
+    /// Answered once the compositor has taken in every request before it.
+    Sync {
+        done: std::sync::mpsc::Sender<()>,
     },
 }
 
@@ -196,9 +201,23 @@ impl EiInjector {
     }
 
     /// Type characters, by keysym, behind the keys already queued; `dropped` hears how many had
-    /// no key.
-    pub(crate) fn text(&self, keysyms: Vec<u32>, dropped: std::sync::mpsc::Sender<usize>) {
-        self.push(Cmd::Text { keysyms, dropped });
+    /// no key. With `whole`, nothing is typed where that is any.
+    pub(crate) fn text(
+        &self,
+        keysyms: Vec<u32>,
+        whole: bool,
+        dropped: std::sync::mpsc::Sender<usize>,
+    ) {
+        self.push(Cmd::Text {
+            keysyms,
+            whole,
+            dropped,
+        });
+    }
+
+    /// Have `done` hear once the compositor has taken in everything queued before.
+    pub(crate) fn sync(&self, done: std::sync::mpsc::Sender<()>) {
+        self.push(Cmd::Sync { done });
     }
 }
 
@@ -296,7 +315,7 @@ const CHORD_KEYSYMS: std::ops::RangeInclusive<u32> = 0xffe7..=0xffee;
 const CONTROL_KEYSYMS: std::ops::RangeInclusive<u32> = 0xffe3..=0xffe4;
 
 /// The character a keysym stands for, 0 for none.
-fn character(keysym: u32) -> u32 {
+pub(crate) fn character(keysym: u32) -> u32 {
     xkb::keysym_to_utf32(xkb::Keysym::new(keysym))
 }
 
@@ -654,10 +673,39 @@ impl Worker {
                 keysym,
                 pressed,
             } => self.emit_key(xkb_keycode, keysym, pressed),
-            Cmd::Text { keysyms, dropped } => {
-                let _ = dropped.send(self.type_text(&keysyms));
+            Cmd::Text {
+                keysyms,
+                whole,
+                dropped,
+            } => {
+                let lacking = if whole { self.lacking(&keysyms) } else { 0 };
+                let left_out = if lacking == 0 {
+                    self.type_text(&keysyms)
+                } else {
+                    lacking
+                };
+                let _ = dropped.send(left_out);
+            }
+            Cmd::Sync { done } => {
+                let callback = self.converter.connection().connection().sync(1);
+                self.converter.add_callback_handler(callback, move |_| {
+                    let _ = done.send(());
+                });
+                let _ = self.context.flush();
             }
         }
+    }
+
+    /// How many of the characters the compositor's active layout has no key for.
+    fn lacking(&self, keysyms: &[u32]) -> usize {
+        let device = self
+            .ready_index(|d| d.keyboard.is_some() && d.layout.is_some())
+            .map(|i| &self.devices[i]);
+        let Some((layout, locks)) = device.and_then(|d| Some((d.layout.as_ref()?, d.locks))) else {
+            return keysyms.len();
+        };
+        let typed = |wanted| wanted != 0 && place_character(layout, locks, wanted).is_some();
+        keysyms.iter().filter(|k| !typed(character(**k))).count()
     }
 
     /// Type each character on the key the compositor's active layout has for it, holding what its
@@ -1067,6 +1115,7 @@ mod tests {
                 text.chars()
                     .map(crate::wayland::keymap::keysym_for_char)
                     .collect(),
+                false,
                 tx,
             );
             rx.recv_timeout(Duration::from_secs(2)).expect("answered")
@@ -1107,6 +1156,23 @@ mod tests {
             keys_sent("us", false, press),
             ["3 true", "3 false", "28 true", "28 false"]
         );
+    }
+
+    /// Text wanted whole is typed whole or not at all, and a sync is answered behind it.
+    #[test]
+    fn text_wanted_whole_is_not_typed_in_part() {
+        let got = keys_sent("us", true, |injector| {
+            for (text, lacking) in [("a\u{e9}b", 1), ("c", 0)] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let keysyms = text.chars().map(crate::wayland::keymap::keysym_for_char);
+                injector.text(keysyms.collect(), true, tx);
+                assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(lacking));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            injector.sync(tx);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+        });
+        assert_eq!(got, ["46 true", "46 false"]);
     }
 
     /// A minimal in-process EIS server on `sock`: it completes the handshake, offers one seat,
