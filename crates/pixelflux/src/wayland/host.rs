@@ -294,18 +294,21 @@ struct LayoutSlot {
     paint_cursor: bool,
     /// The capture's rate in millihertz, the most a portal stream is asked to deliver.
     fps_milli: u32,
+    /// The scale a directly driven Mutter gives the display's monitor; None on other hosts.
+    scale: Option<f32>,
 }
 
 /// What a capture thread is currently aiming at: the encoder's dimensions, the buffer
 /// type its consumer can take, and whether the host paints the cursor in. A size or
 /// buffer-type change forces a slot renegotiation; a cursor change reopens the ext
 /// session, whose option is fixed at creation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Want {
     size: (i32, i32),
     zero_copy: Option<DmabufReader>,
     paint_cursor: bool,
     fps_milli: u32,
+    scale: Option<f32>,
 }
 
 enum ToHost {
@@ -317,6 +320,7 @@ enum ToHost {
         zero_copy: Option<DmabufReader>,
         paint_cursor: bool,
         fps_milli: u32,
+        scale: Option<f32>,
     },
     /// Slot return; `generation` guards against slots recycled by a renegotiation
     /// while the consumer still held the frame.
@@ -1649,22 +1653,23 @@ impl HostSession {
         self.layouts.lock().unwrap().outcome(epoch)
     }
 
-    /// Aim `display_id` at `width`x`height`: assigns every active display its
+    /// Aim `display_id` at `size`: assigns every active display its
     /// host output (by rank), asks the host for all modes and positions in one
     /// atomic configuration, and points the capture threads at their sizes and
     /// buffer types; frames gate until the host applies them. `zero_copy` names the
     /// layouts this display's encoder reads where it imports dmabufs, and the host is
     /// offered only those; `None`, a CPU consumer, needs shm frames it can read, and gets
-    /// them even on a GPU-capable host. Returns the layout request's epoch for
-    /// [`layout_outcome`]; nothing here waits on the host.
+    /// them even on a GPU-capable host. `scale` is the monitor's on a directly driven Mutter,
+    /// one it offers for that size (`mutterclient::fit_scale`). Returns the layout request's
+    /// epoch for [`layout_outcome`]; nothing here waits on the host.
     pub fn start_capture(
         &self,
         display_id: u32,
-        width: i32,
-        height: i32,
+        size: (i32, i32),
         zero_copy: Option<DmabufReader>,
         paint_cursor: bool,
         fps: f64,
+        scale: Option<f32>,
     ) -> u64 {
         if let Some(ctl) = &self.portal {
             ctl.set_paint(paint_cursor);
@@ -1672,10 +1677,11 @@ impl HostSession {
         let assignments = {
             let mut layout = self.layout.lock().unwrap();
             let slot = layout.entry(display_id).or_default();
-            slot.want = (width, height);
+            slot.want = size;
             slot.zero_copy = zero_copy;
             slot.paint_cursor = paint_cursor;
             slot.fps_milli = fps_milli(fps);
+            slot.scale = scale;
             slot.active = true;
             let active: Vec<(u32, LayoutSlot)> = layout
                 .iter()
@@ -2110,14 +2116,17 @@ impl HostSession {
             .collect()
     }
 
-    /// The scale of the host output under a union-layout point: its display's capture size
-    /// over the logical size the portal's stream announces for it, else the output's mode
-    /// over its integer scale.
+    /// The scale of the host output under a union-layout point: the one its display gave it,
+    /// where Mutter is driven directly, else its display's capture size over the logical size
+    /// the portal's stream announces for it, else the output's mode over its integer scale.
     fn scale_at(&self, x: f64, y: f64) -> f64 {
         let slots = self.active_slots();
         let Some(rank) = nearest_slot(&slots, x, y) else {
             return 1.0;
         };
+        if let Some(scale) = slots[rank].scale {
+            return f64::from(scale);
+        }
         let logical = self
             .portal
             .as_ref()
@@ -2498,8 +2507,15 @@ impl LayoutSlot {
             zero_copy: self.zero_copy,
             paint_cursor: self.paint_cursor,
             fps_milli: self.fps_milli,
+            scale: self.scale,
         }
     }
+}
+
+/// A monitor of `size` pixels in logical ones at `scale`, which divides it, if it has one.
+fn logical_size(size: (i32, i32), scale: Option<f32>) -> (i32, i32) {
+    let edge = |px: i32| scale.map_or(px, |s| (px as f32 / s).round() as i32);
+    (edge(size.0), edge(size.1))
 }
 
 /// The active slot holding `(x, y)`, else the one nearest to it, by rank.
@@ -3163,6 +3179,7 @@ fn portal_capture_loop(
                     zero_copy,
                     paint_cursor,
                     fps_milli,
+                    scale,
                 } => {
                     origin = at;
                     want = Some(Want {
@@ -3170,6 +3187,7 @@ fn portal_capture_loop(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale,
                     });
                     if grown {
                         ctl.set_paint(paint_cursor);
@@ -3228,10 +3246,10 @@ fn portal_capture_loop(
                 size: w.size,
                 // The logical size the portal announces for the stream, as injection reads it
                 // (`HostSession::scale_at`), else the output's. A grown monitor's is the
-                // display's: the host is unscaled, and the monitor takes its size from the
-                // stream after the portal announced one.
+                // display's over the scale the stream asks for, if any: the monitor takes its
+                // size from the stream after the portal announced one.
                 logical: if grown {
-                    w.size
+                    logical_size(w.size, w.scale)
                 } else {
                     assigned
                         .and_then(|si| live.session.streams[si].size)
@@ -3240,6 +3258,7 @@ fn portal_capture_loop(
                 },
             },
             exact_size,
+            scale: w.scale,
             draw_cursor: consumer_paints_cursor(w.paint_cursor, live.session.cursor_mode),
         };
         match &stream {
@@ -3860,6 +3879,7 @@ fn capture_loop(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale: None,
                     };
                     if want != Some(next) {
                         warned_mismatch = false;
@@ -4213,6 +4233,7 @@ fn capture_loop_ext(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale: None,
                     };
                     if *want != Some(next) {
                         warned_mismatch = false;
@@ -4593,6 +4614,7 @@ fn drain_ctl(
                     zero_copy,
                     paint_cursor,
                     fps_milli,
+                    scale: None,
                 };
                 if *want != Some(next) {
                     *want = Some(next);
@@ -5249,6 +5271,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         assert_eq!(
             output_fraction(&slot, 1, 0, 100.0 + 960.0, 50.0 + 540.0),
@@ -5274,6 +5297,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         assert_eq!(
             stream_point(&slot, (2040, 1152), 1920.0 + 3000.0, 2000.0),
@@ -5283,6 +5307,21 @@ mod tests {
             stream_point(&slot, (2040, 1152), 1920.0 + 9000.0, -5.0),
             (2039.0, 0.0)
         );
+    }
+
+    /// What a relative pixel and a finger's scroll are divided by on a monitor Mutter scales.
+    #[test]
+    fn a_scaled_monitor_is_smaller_in_logical_pixels() {
+        assert_eq!(logical_size((2560, 1312), None), (2560, 1312));
+        assert_eq!(logical_size((2560, 1312), Some(2.0)), (1280, 656));
+        assert_eq!(logical_size((2560, 1312), Some(4.0 / 3.0)), (1920, 984));
+        let place = crate::wayland::pwcapture::CursorPlace {
+            origin: (0, 0),
+            size: (1600, 820),
+            logical: logical_size((1600, 820), Some(1.25)),
+        };
+        let at = crate::wayland::pwcapture::host_pointer_at(place, (1600, 820), 1000, 400, 0);
+        assert_eq!((at.x, at.y, at.scale), (1000.0, 400.0, 1.25));
     }
 
     /// A cursor meta comes back as the union point the pointer was injected at: placing it
@@ -5297,6 +5336,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         let logical = (2040, 1152);
         let (lx, ly) = stream_point(&slot, logical, 1920.0 + 3000.0, 2000.0);
