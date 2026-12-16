@@ -20,7 +20,8 @@
 //!   the paste chord takes: the whole text without the fake input, else only the characters
 //!   KWin's keymap cannot spell. A directly driven Mutter has none of these and is never pasted
 //!   into, since a terminal inserts the last selected text for that chord: text goes on the keys
-//!   of Mutter's own active layout, and a character it lacks is left out. The Wayland path is
+//!   of Mutter's own active layout where that has all of it, else through the desktop's IBus as
+//!   text, and a character neither can carry is left out. The Wayland path is
 //!   subprocess-free by design; never reintroduce wtype, wl-copy, or similar forks where the
 //!   in-process pixelflux harness exists.
 //! - X11 keyboard: in-process XTEST ([`x11_keyboard::XTestKeyboard`], with a dynamic

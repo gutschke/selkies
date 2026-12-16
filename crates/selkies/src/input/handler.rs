@@ -1660,8 +1660,9 @@ impl Dispatcher {
     }
 
     /// Type `text` into a directly driven Mutter; false, with nothing done, under any other
-    /// compositor. Each character goes on the key Mutter's active layout has for it, and one it
-    /// has none for is left out. It is never pasted: the paste chord inserts the last selected
+    /// compositor. It goes on the keys of Mutter's active layout where that has them all, else as
+    /// text through the desktop's IBus; where what has the focus takes none, the characters the
+    /// layout lacks are left out. It is never pasted: the paste chord inserts the last selected
     /// text in a terminal, its newline too, which runs as a command whatever was selected.
     async fn mutter_type_text(&self, text: &str) -> bool {
         let Some(seat) = self.seat.clone().filter(|s| s.drives_mutter()) else {
@@ -1676,7 +1677,7 @@ impl Dispatcher {
         match typed {
             Ok(lacking) if lacking + unnamed == 0 => {}
             Ok(lacking) => {
-                warn!(target: "input", "{} of {total} typed characters left out: the desktop's keyboard layout has no key for them. A layout that has them can be added in the desktop's keyboard settings.", lacking + unnamed)
+                warn!(target: "input", "{} of {total} typed characters left out: the desktop's keyboard layout has no key for them, and no text could be handed over through IBus. A layout that has them can be added in the desktop's keyboard settings.", lacking + unnamed)
             }
             Err(e) => {
                 warn!(target: "input", "{total} typed characters left out: {e}")
