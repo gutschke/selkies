@@ -26,6 +26,9 @@ struct Daemon {
     /// The marks are registered, and the engine tells of them.
     registered: bool,
     tells: bool,
+    /// The name is the picker's under test, and a mark was told to the one after it.
+    named: bool,
+    deaf: bool,
     /// A commit Mutter has not ended, and how many were dropped for the next.
     open: bool,
     dropped: u32,
@@ -108,6 +111,7 @@ async fn answer_calls(sock: UnixStream, state: Shared) -> Option<()> {
                 let (focus, answer) = {
                     let mut d = state.lock().unwrap();
                     d.seen.push("take".into());
+                    d.named = OURS.contains(&d.answer);
                     (d.focus, d.answer)
                 };
                 let answered = reply().build(&answer).unwrap();
@@ -129,9 +133,12 @@ async fn answer_calls(sock: UnixStream, state: Shared) -> Option<()> {
                 reply().build(&true)
             }
             "ReleaseName" => {
-                state.lock().unwrap().seen.push("let go".into());
+                let mut d = state.lock().unwrap();
+                d.seen.push("let go".into());
+                d.named = false;
                 reply().build(&1u32)
             }
+            "Get" => reply().build(&(Variant::new(7u32),)),
             "PanelExtension" => {
                 let body = message.body();
                 let event: Variant<'_> = body.deserialize().unwrap();
@@ -159,7 +166,19 @@ async fn answer_calls(sock: UnixStream, state: Shared) -> Option<()> {
                 let body = message.body();
                 let keys: Variant<'_> = body.deserialize().unwrap();
                 assert_eq!(keys.value_signature().to_string(), "a{sv}");
-                state.lock().unwrap().registered = true;
+                let Variant::Dict(keys) = &keys else {
+                    panic!("{keys:?}");
+                };
+                // As libibus does, which forgets a name that comes without keys.
+                let on = |keys: &Variant<'_>| {
+                    assert_eq!(keys.value_signature().to_string(), "av");
+                    matches!(keys, Variant::Array(keys) if !keys.is_empty())
+                };
+                let mut on = keys.iter().map(|(_, keys)| match keys {
+                    Variant::Variant(keys) => on(keys),
+                    keys => on(keys),
+                });
+                state.lock().unwrap().registered = on.any(|on| on);
                 continue;
             }
             "CommitText" => {
@@ -204,6 +223,7 @@ impl Shell {
                     Err(letter) => d.seen.push(letter.into()),
                     Ok(mark) => {
                         if d.registered && d.tells {
+                            d.deaf |= !d.named;
                             let conn = d.conn.clone().unwrap();
                             zbus::block_on(press(&conn, &format!("{MARK}{mark}")));
                         }
@@ -293,6 +313,181 @@ fn an_engine_without_marks_is_waited_for_once() {
     assert_eq!(daemon.lock().unwrap().seen, ["take", "é", "take", "è"]);
 }
 
+/// Nor one for each pause, after which the daemon names the focus anew.
+#[test]
+fn an_engine_without_marks_is_waited_for_no_more_after_pauses() {
+    let (mut ibus, daemon) = daemon(Some(SHELL), 1);
+    daemon.lock().unwrap().tells = false;
+    let mut took = [Duration::ZERO; 4];
+    for took in &mut took {
+        let start = Instant::now();
+        assert_eq!(type_into(&mut ibus, &daemon, "é"), Ok(None));
+        *took = start.elapsed();
+        ibus.let_go().unwrap();
+        std::thread::sleep(HOLD);
+    }
+    assert!(took[0] >= FOLLOW && took[1] >= FOLLOW, "{took:?}");
+    assert!(took[2] < FOLLOW / 2 && took[3] < FOLLOW / 2, "{took:?}");
+    // One that tells after all is asked again.
+    let conn = daemon.lock().unwrap().conn.clone().unwrap();
+    zbus::block_on(press(&conn, &format!("{MARK}0")));
+    ibus.round_trip(soon()).unwrap();
+    assert!(ibus.heard().mute.is_none());
+}
+
+/// The daemon gives a mark to whoever has the name by then, and IBus's picker does not end it.
+#[test]
+fn a_mark_that_comes_late_leaves_the_window_alive() {
+    let (mut ibus, daemon) = daemon(Some(SHELL), 1);
+    let shell = Shell::new(&daemon, FOLLOW + ANSWER * 3);
+    assert_eq!(shell.commit(&mut ibus, "é"), Ok(None));
+    ibus.let_go().unwrap();
+    assert!(!ibus.heard().held);
+    std::thread::sleep(FOLLOW + ANSWER);
+    {
+        let d = daemon.lock().unwrap();
+        assert_eq!(d.seen, ["take", "é", "let go"]);
+        assert!(!d.open && !d.deaf, "the mark went to the next picker");
+    }
+    // One on its way from the engine is waited for.
+    let conn = daemon.lock().unwrap().conn.clone().unwrap();
+    ibus.take(soon()).unwrap();
+    ibus.heard().due = Some(2);
+    let engine = std::thread::spawn(move || {
+        std::thread::sleep(ANSWER / 4);
+        zbus::block_on(press(&conn, &format!("{MARK}2")));
+    });
+    let start = Instant::now();
+    ibus.let_go().unwrap();
+    assert!(start.elapsed() >= ANSWER / 4 && engine.is_finished());
+    // The name is taken anew with its marks.
+    assert_eq!(type_into(&mut ibus, &daemon, "è"), Ok(None));
+    assert!(ibus.heard().unsaid == 0 && daemon.lock().unwrap().registered);
+}
+
+/// The worker on a desktop made of two fake daemons, the IBus one and the Shell's.
+struct Worker {
+    requests: mpsc::Sender<Request>,
+    ibus: Shared,
+    _dir: tempfile::TempDir,
+}
+
+impl Worker {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0123-unix-wayland-0");
+        address_file(&file, "ours", 41);
+        let (address, _) = address_in(&file).unwrap();
+        let (ibus, state) = daemon(Some(SHELL), 1);
+        let (shell, _) = daemon(None, 1);
+        let desktop = Desktop {
+            session: shell.conn.clone(),
+            ibus,
+            shell: 0,
+            file,
+            address,
+        };
+        let (requests, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            serve(&rx, Some(desktop));
+            drop(shell);
+        });
+        Self {
+            requests,
+            ibus: state,
+            _dir: dir,
+        }
+    }
+
+    /// Without marks, so that nothing but the daemon is waited for.
+    fn commit(&self, text: &str) -> Result<(), String> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let request = Request {
+            text: text.into(),
+            marks: Vec::new(),
+            until: Instant::now() + LIMIT,
+            reply,
+        };
+        self.requests.send(request).unwrap();
+        answer.recv().unwrap()
+    }
+
+    fn stuck(&self, stuck: bool) {
+        self.ibus.lock().unwrap().stuck = stuck;
+    }
+}
+
+/// A loaded machine is slow now and then, which must not cost the words typed meanwhile.
+#[test]
+fn a_slow_answer_loses_no_text() {
+    let worker = Worker::new();
+    assert_eq!(worker.commit("a"), Ok(()));
+    worker.stuck(true);
+    let ibus = worker.ibus.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(ANSWER * 8 / 5);
+        ibus.lock().unwrap().stuck = false;
+    });
+    assert_eq!(worker.commit("é"), Ok(()));
+    // One that takes longer than a text may costs that text, and not those after it.
+    worker.stuck(true);
+    assert!(worker.commit("lost").is_err());
+    let ibus = worker.ibus.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(ANSWER / 2);
+        ibus.lock().unwrap().stuck = false;
+    });
+    assert_eq!(worker.commit("è"), Ok(()));
+    let seen = worker.ibus.lock().unwrap().seen.clone();
+    let texts: Vec<_> = seen.iter().filter(|s| *s != "take").collect();
+    assert_eq!(texts, ["a", "é", "è"]);
+}
+
+/// A daemon that hangs holds up one text for its time and the rest together for [`ANSWER`]; it is
+/// still listened to, so that a mark it had is ended, and the name given back.
+#[test]
+fn a_daemon_that_hangs_is_listened_to() {
+    let worker = Worker::new();
+    worker.stuck(true);
+    assert!(worker.commit("é").is_err());
+    let start = Instant::now();
+    for _ in 0..50 {
+        assert!(worker.commit("è").is_err());
+    }
+    assert!(start.elapsed() < ANSWER * 2, "{:?}", start.elapsed());
+    worker.stuck(false);
+    let conn = worker.ibus.lock().unwrap().conn.clone().unwrap();
+    zbus::block_on(press(&conn, &format!("{MARK}1")));
+    std::thread::sleep(HOLD * 2);
+    let d = worker.ibus.lock().unwrap();
+    assert!(d.off.contains(&(format!("{MARK}1"), false)), "{:?}", d.off);
+    assert_eq!(d.seen.last().unwrap(), "let go");
+    assert!(!d.seen.iter().any(|s| s == "é" || s == "è"), "{:?}", d.seen);
+}
+
+/// What waits for an answer leaves nothing behind once it has it.
+#[test]
+fn an_alarm_ends_with_what_it_is_for() {
+    struct Bell(mpsc::Sender<()>);
+    impl std::task::Wake for Bell {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+        }
+    }
+    let bell = || {
+        let (tx, rx) = mpsc::channel();
+        (Waker::from(Arc::new(Bell(tx))), rx)
+    };
+    let (waker, rung) = bell();
+    let alarm_on = alarm(Duration::from_millis(20), waker);
+    assert_eq!(rung.recv_timeout(ANSWER), Ok(()));
+    drop(alarm_on);
+    let (waker, rung) = bell();
+    drop(alarm(Duration::from_secs(60), waker));
+    let gone = Err(mpsc::RecvTimeoutError::Disconnected);
+    assert_eq!(rung.recv_timeout(ANSWER), gone, "its thread sleeps on");
+}
+
 /// With nowhere to put the text nothing is sent, so the caller may type what it can.
 #[test]
 fn text_nothing_takes_is_not_sent() {
@@ -359,7 +554,11 @@ fn a_daemon_that_hangs_is_given_up() {
     let (mut ibus, daemon) = daemon(Some(SHELL), 1);
     daemon.lock().unwrap().stuck = true;
     assert_eq!(type_into(&mut ibus, &daemon, "é"), Err(Failure::Late));
-    assert!(start.elapsed() < ANSWER * 3, "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < ANSWER * 2 + LIMIT,
+        "{:?}",
+        start.elapsed()
+    );
     drop(ibus);
     daemon.lock().unwrap().stuck = false;
     std::thread::sleep(ANSWER);
@@ -422,6 +621,12 @@ fn the_address_is_that_of_a_daemon_of_this_desktop() {
     assert_eq!(of(&[7, 411, 412]), Ok((file, address)));
     assert!(of(&[7, 4]).is_err(), "another desktop's daemon wrote last");
     assert!(of(&[41, 412]).is_err(), "two addresses");
+    let fifo = std::ffi::CString::new(dir.path().join("0123-unix-2").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = mpsc::channel();
+    let path = dir.path().to_path_buf();
+    std::thread::spawn(move || tx.send(address_of(&path, &HashSet::from([412])).is_ok()));
+    assert_eq!(rx.recv_timeout(ANSWER), Ok(true), "waits for a writer");
 }
 
 /// Two Shells on one daemon: its focus may be in either desktop.

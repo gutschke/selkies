@@ -27,19 +27,27 @@
 //! picker registers it with the engine as IBus's own shortcuts are, and the engine, instead of
 //! passing it on, tells the picker, which then knows the keys before it to be through. With an
 //! engine that does not tell, [`Desk::settle`] waits for what can be asked and guesses the rest.
+//! So it does amid a dead-key or compose sequence, where IBus's own engine drops the mark, and
+//! goes on with the sequence behind the text.
 //!
 //! A shortcut makes the daemon pass every key no engine took to the picker, and wait for its
 //! answer, until the picker ends that, so [`Ear`] does both whenever it is told, for the user's
-//! own shortcuts too, which have no effect while the name is ours.
+//! own shortcuts too, which have no effect while the name is ours. IBus's picker does not end one
+//! it does not know, and the window would stay deaf: a mark may come long after the text was given
+//! up, so the connection is kept then, and the marks are taken back before the name is.
 //!
 //! Keys, buttons, and scrolling wait behind a text, so it has [`LIMIT`] for everything, and what
-//! was not sent by then never is: the caller has typed in its place what it can.
+//! was not sent by then never is: the caller has typed in its place what it can. The desktop is
+//! then asked whether it answers again, and until it does, texts are refused.
 
 use std::collections::HashSet;
+use std::io::Read;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, mpsc};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use crate::wayland::eiclient::character;
@@ -71,20 +79,25 @@ const MARK: &str = "pixelflux-mark-";
 /// What a text may take before it is given up, the wait behind the keys included, and for a long
 /// one each of its pieces.
 pub(crate) const LIMIT: Duration = Duration::from_millis(1500);
-/// What the daemon, which waits for nobody, may take for an answer.
+/// What is waited for an answer by a text behind one that had none, and with no text to send.
 const ANSWER: Duration = Duration::from_millis(500);
 /// What a mark may take; a Shell busy for longer is not told from an engine that tells nothing.
 const FOLLOW: Duration = Duration::from_secs(1);
 /// What an engine that does not tell may take for the last key before the text.
 const SETTLE: Duration = Duration::from_millis(10);
-/// How long texts are refused unasked after one ran out of time.
+/// How long a desktop that did not answer is listened to before it is asked again.
 const REST: Duration = Duration::from_secs(3);
 /// How long the name is kept after a text, for the next.
 const HOLD: Duration = Duration::from_secs(2);
+/// How long no mark is sent after the engine left one unsaid: it may have been amid a dead-key
+/// sequence the first time, and tells nothing at all if the next is not said either.
+const MUTE: [Duration; 2] = [HOLD, Duration::from_secs(60)];
+/// What an address file may hold, which is far more than IBus writes.
+const ADDRESS: u64 = 64 << 10;
 /// Bytes per commit, as many as text-input allows in one.
 const PIECE: usize = 4000;
 /// The messages kept until [`Ear`] is run again.
-const QUEUE: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4096).unwrap();
+const QUEUE: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 struct Request {
     text: String,
@@ -101,7 +114,7 @@ pub(crate) fn commit(text: &str, marks: Vec<u32>, until: Instant) -> Result<(), 
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("pf-ibus".into())
-            .spawn(move || serve(&rx))
+            .spawn(move || serve(&rx, None))
             .expect("spawn the IBus thread");
         Mutex::new(tx)
     });
@@ -119,42 +132,84 @@ pub(crate) fn commit(text: &str, marks: Vec<u32>, until: Instant) -> Result<(), 
     answer.recv().map_err(|_| "the IBus thread ended")?
 }
 
-fn serve(requests: &mpsc::Receiver<Request>) {
-    let mut desktop = None;
-    let mut rest: Option<Instant> = None;
+fn serve(requests: &mpsc::Receiver<Request>, mut desktop: Option<Desktop>) {
+    // A desktop that did not answer: where it comes from once it does, and until when a text waits.
+    let mut asked: Option<(mpsc::Receiver<Option<Desktop>>, Instant)> = None;
     loop {
-        let held = desktop
-            .as_ref()
-            .is_some_and(|d: &Desktop| d.ibus.heard().held);
-        let request = if held {
+        let request = if asked.is_some() || desktop.as_ref().is_some_and(|d| d.ibus.heard().held) {
             requests.recv_timeout(HOLD)
         } else {
             requests
                 .recv()
                 .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
-        match request {
-            Ok(request) => {
-                let done = if rest.is_some_and(|rest| Instant::now() < rest) {
-                    Err(Failure::Refused("the desktop did not answer just now"))
-                } else {
-                    commit_on(&mut desktop, &request)
-                };
-                if done == Err(Failure::Late) {
-                    // What it still has to answer must not be taken for the answer to another.
-                    desktop = None;
-                    rest = Some(Instant::now() + REST);
+        if matches!(request, Err(mpsc::RecvTimeoutError::Disconnected)) {
+            return;
+        }
+        if let Some((answered, until)) = &asked {
+            let left = match request {
+                Ok(_) => until.saturating_duration_since(Instant::now()),
+                Err(_) => Duration::ZERO,
+            };
+            match answered.recv_timeout(left) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(request) = request {
+                        let _ = request
+                            .reply
+                            .send(Err("the desktop does not answer".into()));
+                    }
+                    continue;
                 }
-                let _ = request.reply.send(done.map_err(String::from));
+                answer => desktop = answer.ok().flatten(),
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if desktop.as_mut().is_some_and(|d| d.ibus.let_go().is_err()) {
-                    desktop = None;
-                }
+            asked = None;
+        }
+        let done = match &request {
+            Ok(request) => commit_on(&mut desktop, request),
+            // Also when it answers again, for it may have given the name since.
+            Err(_) => desktop.as_mut().map_or(Ok(()), |d| d.ibus.let_go()),
+        };
+        match done {
+            // It may still own the name, with a mark on its way, so it is kept.
+            Err(Failure::Late) => {
+                asked = Some((ask_again(desktop.take()), Instant::now() + ANSWER));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(Failure::Broken(_)) => desktop = None,
+            _ => {}
+        }
+        if let Ok(request) = request {
+            let _ = request.reply.send(done.map_err(String::from));
         }
     }
+}
+
+/// The desktop once it answers, or a new one if there is none, on a thread of its own; `None` if
+/// it is gone.
+fn ask_again(desktop: Option<Desktop>) -> mpsc::Receiver<Option<Desktop>> {
+    let (tx, rx) = mpsc::channel();
+    let ask = move || {
+        let desktop = loop {
+            let until = Instant::now() + REST;
+            match &desktop {
+                Some(d) => match d.answers(until) {
+                    Ok(()) => break desktop,
+                    Err(Failure::Late) if !d.left() => {}
+                    Err(_) => break None,
+                },
+                None => {
+                    if let Ok(opened) = run(until, Desktop::open()) {
+                        break opened.ok();
+                    }
+                }
+            }
+        };
+        let _ = tx.send(desktop);
+    };
+    // Without a thread `tx` is dropped, and the next text finds out itself.
+    let _ = std::thread::Builder::new()
+        .name("pf-ibus-ask".into())
+        .spawn(ask);
+    rx
 }
 
 /// The connections are kept from one text to the next; a failure with old ones, as after IBus
@@ -180,7 +235,7 @@ fn commit_on(desktop: &mut Option<Desktop>, request: &Request) -> Result<(), Fai
 /// The end of `what`, unless it is not there by `until`; then it is dropped where it stands.
 fn run<T>(until: Instant, what: impl Future<Output = T>) -> Result<T, Failure> {
     let mut what = std::pin::pin!(what);
-    let mut timer = false;
+    let mut timer = None;
     zbus::block_on(std::future::poll_fn(|cx| {
         if let Poll::Ready(done) = what.as_mut().poll(cx) {
             return Poll::Ready(Ok(done));
@@ -189,15 +244,20 @@ fn run<T>(until: Instant, what: impl Future<Output = T>) -> Result<T, Failure> {
         if left.is_zero() {
             return Poll::Ready(Err(Failure::Late));
         }
-        if !std::mem::replace(&mut timer, true) {
-            let waker = cx.waker().clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(left);
-                waker.wake();
-            });
-        }
+        timer.get_or_insert_with(|| alarm(left, cx.waker().clone()));
         Poll::Pending
     }))
+}
+
+/// Wakes `waker` after `left`, unless what this returns is dropped before.
+fn alarm(left: Duration, waker: Waker) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if rx.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+            waker.wake();
+        }
+    });
+    tx
 }
 
 /// Why a text was not sent.
@@ -279,6 +339,12 @@ impl Desktop {
         address_in(&self.file).is_none_or(|(address, _)| address != self.address)
     }
 
+    /// Whether the daemon and the Shell answer.
+    fn answers(&self, until: Instant) -> Result<(), Failure> {
+        self.ibus.round_trip(until)?;
+        ask_shell(&self.session, until)
+    }
+
     fn commit(&mut self, request: &Request) -> Result<(), Failure> {
         if std::env::var_os("IBUS_ADDRESS_FILE").is_none()
             && another_shell(Path::new("/proc"), self.shell)
@@ -294,22 +360,25 @@ impl Desktop {
                     host.tap_host_keys(keys);
                 }
             },
-            answer: &|until| {
-                let call = self.session.call_method(
-                    Some(REMOTE_DESKTOP),
-                    REMOTE_DESKTOP_PATH,
-                    Some("org.freedesktop.DBus.Properties"),
-                    "Get",
-                    &(REMOTE_DESKTOP, "SupportedDeviceTypes"),
-                );
-                Ok(run(until, call)?.map(drop)?)
-            },
+            answer: &|until| ask_shell(&self.session, until),
         };
         if let Some(why) = self.ibus.commit(&request.text, &desk, request.until)? {
             eprintln!("[HostCapture] Text handed to IBus may be lost: {why}.");
         }
         Ok(())
     }
+}
+
+/// Have the main loop of the Shell on `session` answer a question.
+fn ask_shell(session: &Connection, until: Instant) -> Result<(), Failure> {
+    let call = session.call_method(
+        Some(REMOTE_DESKTOP),
+        REMOTE_DESKTOP_PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(REMOTE_DESKTOP, "SupportedDeviceTypes"),
+    );
+    Ok(run(until, call)?.map(drop)?)
 }
 
 /// What a text needs of the desktop beside IBus.
@@ -350,7 +419,15 @@ fn address_dir() -> Option<PathBuf> {
 
 /// The address `file` holds, and the process ID of the daemon that wrote it.
 fn address_in(file: &Path) -> Option<(String, u32)> {
-    let text = std::fs::read_to_string(file).ok()?;
+    // Opening a FIFO, and reading it, would wait for who writes to it.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file)
+        .ok()
+        .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))?;
+    let mut text = String::new();
+    file.take(ADDRESS).read_to_string(&mut text).ok()?;
     let value = |key: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
@@ -434,6 +511,8 @@ struct IBus {
     ear: Arc<Ear>,
     /// The place in [`MARKS`] of the last mark used.
     mark: usize,
+    /// The daemon was told of the marks since it gave the name.
+    registered: bool,
 }
 
 /// What the daemon has said, taken in and answered as it comes, on a thread of its own.
@@ -451,12 +530,13 @@ struct Heard {
     focused: bool,
     /// The focus, or the name, went since this was last cleared.
     left: bool,
-    /// The mark that came through last.
-    mark: Option<usize>,
-    /// The engine left a mark unsaid, so none is sent until the focus moves.
-    mute: bool,
+    /// The mark sent last, until it comes through.
+    due: Option<usize>,
+    /// How many marks in a row the engine left unsaid, and until when none is sent for it.
+    unsaid: usize,
+    mute: Option<Instant>,
     /// The call waited for, and whether it asks for the name.
-    asked: Option<(std::num::NonZeroU32, bool)>,
+    asked: Option<(NonZeroU32, bool)>,
     reply: Option<Message>,
     closed: bool,
 }
@@ -500,7 +580,6 @@ impl Ear {
                 heard.focused = body
                     .deserialize::<zbus::ObjectPath<'_>>()
                     .is_ok_and(|path| !path.ends_with(NO_CONTEXT));
-                heard.mute = false;
             }
             Some("FocusOut") => {
                 let mut heard = self.lock();
@@ -532,8 +611,9 @@ impl Ear {
                 }
                 if mark.is_some() {
                     let mut heard = self.lock();
-                    heard.mark = mark;
-                    heard.mute = false;
+                    heard.due.take_if(|due| Some(*due) == mark);
+                    heard.unsaid = 0;
+                    heard.mute = None;
                 }
             }
             _ => {}
@@ -579,11 +659,25 @@ impl IBus {
             .name("pf-ibus-ear".into())
             .spawn(move || zbus::block_on(listener.listen(its_conn, stream)))
             .map_err(|e| Failure::Broken(e.to_string()))?;
-        Ok(Self { conn, ear, mark: 0 })
+        Ok(Self {
+            conn,
+            ear,
+            mark: 0,
+            registered: false,
+        })
     }
 
     fn heard(&self) -> MutexGuard<'_, Heard> {
         self.ear.lock()
+    }
+
+    /// Put something on the way to the daemon. One that does not even read leaves no more to do
+    /// with the connection, on which part of a message may be.
+    fn send(&self, what: impl Future<Output = zbus::Result<()>>) -> Result<(), Failure> {
+        match run(Instant::now() + ANSWER, what) {
+            Err(Failure::Late) => Err(Failure::Broken("the daemon does not read".into())),
+            sent => Ok(sent??),
+        }
     }
 
     /// The daemon's answer. Everything it said before has then been heard.
@@ -591,7 +685,6 @@ impl IBus {
     where
         A: serde::Serialize + zbus::zvariant::DynamicType,
     {
-        let until = until.min(Instant::now() + ANSWER);
         let call = Message::method_call(DBUS_PATH, method)
             .destination(DBUS)
             .interface(DBUS)
@@ -604,7 +697,7 @@ impl IBus {
             ));
             heard.reply = None;
         }
-        run(until, self.conn.send(&call))??;
+        self.send(self.conn.send(&call))?;
         let reply = self.ear.wait(until, |heard| heard.reply.take())?;
         match reply.message_type() {
             Type::Error => Err(zbus::Error::from(reply).into()),
@@ -617,26 +710,27 @@ impl IBus {
         self.ask("NameHasOwner", &(PICKER,), until).map(drop)
     }
 
-    fn say<B>(&self, signal: &str, body: &B, until: Instant) -> Result<(), Failure>
+    fn say<B>(&self, signal: &str, body: &B) -> Result<(), Failure>
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
     {
-        Ok(run(until, say(&self.conn, signal, body))??)
+        self.send(say(&self.conn, signal, body))
     }
 
     /// Own the picker's name, and learn what has the focus, which the daemon says right after it
     /// gave the name.
-    fn take(&self, until: Instant) -> Result<(), Failure> {
+    fn take(&mut self, until: Instant) -> Result<(), Failure> {
         let answer = self.ask("RequestName", &(PICKER, TAKE_NAME), until)?;
         if !self.heard().held {
             return Err(Failure::Refused(
                 "another program is IBus's emoji picker and does not step aside",
             ));
         }
-        if answer.body().deserialize::<u32>()? == OURS[0] {
+        if answer.body().deserialize::<u32>()? == OURS[0] || !self.registered {
             // Keys may still be going to the picker before us.
-            self.say("PanelExtension", &(off("", false),), until)?;
-            self.say("PanelExtensionRegisterKeys", &(mark_keys(),), until)?;
+            self.say("PanelExtension", &(off("", false),))?;
+            self.say("PanelExtensionRegisterKeys", &(mark_keys(true),))?;
+            self.registered = true;
         }
         self.round_trip(until)
     }
@@ -644,15 +738,16 @@ impl IBus {
     /// Wait until the keys typed before are through, by the last of `count` marks behind them.
     fn follow(&mut self, desk: &Desk<'_>, count: usize, until: Instant) -> Result<(), Failure> {
         let marks = desk.marks;
-        if marks.len() != MARKS.len() || self.heard().mute {
+        let mute = self.heard().mute.is_some_and(|mute| Instant::now() < mute);
+        if marks.len() != MARKS.len() || mute {
             return desk.settle(self, until);
         }
         let next: Vec<usize> = (1..=count).map(|i| (self.mark + i) % MARKS.len()).collect();
         self.mark = next[count - 1];
-        self.heard().mark = None;
+        self.heard().due = Some(self.mark);
         (desk.tap)(next.iter().map(|i| marks[*i]).collect());
         let came = |heard: &mut Heard| {
-            let came = heard.mark == Some(self.mark);
+            let came = heard.due.is_none();
             (came || !heard.focused).then_some(came)
         };
         match self.ear.wait(until.min(Instant::now() + FOLLOW), came) {
@@ -660,7 +755,15 @@ impl IBus {
             // Without a focus it goes to no engine.
             Ok(false) => desk.settle(self, until),
             Err(Failure::Late) => {
-                self.heard().mute = true;
+                {
+                    let mut heard = self.heard();
+                    heard.mute = Some(Instant::now() + MUTE[heard.unsaid.min(1)]);
+                    heard.unsaid += 1;
+                }
+                eprintln!(
+                    "[HostCapture] The input method does not tell when the keys before a text are \
+                     through; the text may overtake them."
+                );
                 desk.settle(self, until)
             }
             Err(e) => Err(e),
@@ -706,7 +809,7 @@ impl IBus {
                     };
                 }
             }
-            match self.say("CommitText", &(ibus_text(piece),), until) {
+            match self.say("CommitText", &(ibus_text(piece),)) {
                 Err(Failure::Broken(e)) if i == 0 => return Err(Failure::Broken(e)),
                 Err(e) => return doubt(e.into()),
                 Ok(()) => {}
@@ -725,7 +828,18 @@ impl IBus {
 
     fn let_go(&mut self) -> Result<(), Failure> {
         let until = Instant::now() + ANSWER;
-        self.say("PanelExtension", &(off("", false),), until)?;
+        self.registered = false;
+        // A mark that comes after the name went would leave the window deaf. One the Shell still
+        // has then goes to the program as a key, and one the engine has is waited for.
+        self.say("PanelExtensionRegisterKeys", &(mark_keys(false),))?;
+        self.round_trip(until)?;
+        let due = |heard: &mut Heard| heard.due.is_none().then_some(());
+        match self.ear.wait(until, due) {
+            Err(Failure::Late) => self.heard().due = None,
+            waited => waited?,
+        }
+        let until = Instant::now() + ANSWER;
+        self.say("PanelExtension", &(off("", false),))?;
         self.ask("ReleaseName", &(PICKER,), until)?;
         // The daemon may say that the name went after it has answered.
         self.round_trip(until)?;
@@ -772,10 +886,11 @@ fn off(name: &str, engine: bool) -> Variant<'_> {
 
 /// [`MARKS`] as the picker registers shortcuts: for each name the keysym, the keycode (0 for any),
 /// and the modifiers of every way to press it. Caps Lock (2) and Num Lock (16) are not compared.
-fn mark_keys() -> Variant<'static> {
+/// Unless `on`, there is no way, for which the engine forgets the name.
+fn mark_keys(on: bool) -> Variant<'static> {
     let keys = |keysym: u32| -> Vec<Variant<'static>> {
         (0..=0xFF)
-            .filter(|modifiers| modifiers & 0x12 == 0)
+            .filter(|modifiers| on && modifiers & 0x12 == 0)
             .map(|modifiers: i32| Variant::new((keysym as i32, 0i32, modifiers)))
             .collect()
     };
