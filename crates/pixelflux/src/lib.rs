@@ -984,9 +984,15 @@ pub enum ThreadCommand {
         dropped: std::sync::mpsc::Sender<usize>,
     },
     /// Ack once the host compositor has taken in the input injected before this, for text that
-    /// next reaches its clients by another path; hangs up where no libei carries the input.
+    /// next reaches its clients by another path, with the keys (evdev) its layout has for
+    /// `keysyms`, or none where it lacks one; hangs up where no libei carries the input.
     SyncHostInput {
-        done: std::sync::mpsc::Sender<()>,
+        keysyms: &'static [u32],
+        done: std::sync::mpsc::Sender<Vec<u32>>,
+    },
+    /// Press and release these keys (evdev) in the host compositor, behind all input before.
+    TapHostKeys {
+        keys: Vec<u32>,
     },
     /// Ack once the events of every previously queued command went out on the clients'
     /// sockets, for a caller that next reaches a client by another path (KWin's fake input).
@@ -8540,9 +8546,14 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     host.type_text(keysyms, whole, dropped);
                 }
             }
-            ThreadCommand::SyncHostInput { done } => {
+            ThreadCommand::SyncHostInput { keysyms, done } => {
                 if let Some(host) = &state.host {
-                    host.sync_input(done);
+                    host.sync_input(keysyms, done);
+                }
+            }
+            ThreadCommand::TapHostKeys { keys } => {
+                if let Some(host) = &state.host {
+                    host.tap_keys(keys);
                 }
             }
             ThreadCommand::SyncSeat { reply } => {
@@ -10052,12 +10063,24 @@ impl Compositor {
             .map_err(|_| Error::Unavailable("the host session types no text".into()))
     }
 
-    /// Wait until the host compositor has taken in the input injected before this, at most 2 s.
-    pub fn sync_host_input(&self) {
+    /// Wait until the host compositor has taken in the input injected before this: the keys
+    /// (evdev) its layout has for `keysyms`, none where it lacks one of them, or `None` where it
+    /// did not answer by `until`.
+    pub(crate) fn sync_host_input(
+        &self,
+        keysyms: &'static [u32],
+        until: Instant,
+    ) -> Option<Vec<u32>> {
         let (done, wait) = std::sync::mpsc::channel();
-        if self.send(ThreadCommand::SyncHostInput { done }).is_ok() {
-            let _ = wait.recv_timeout(Duration::from_secs(2));
-        }
+        self.send(ThreadCommand::SyncHostInput { keysyms, done })
+            .ok()?;
+        wait.recv_timeout(until.saturating_duration_since(Instant::now()))
+            .ok()
+    }
+
+    /// Press and release these keys (evdev) in the host compositor, behind all input before.
+    pub(crate) fn tap_host_keys(&self, keys: Vec<u32>) {
+        let _ = self.send(ThreadCommand::TapHostKeys { keys });
     }
 
     /// Wait until the events of the input injected before this went out on the clients'
@@ -11239,8 +11262,11 @@ impl ScreenCapture {
         let mut left_out = 0;
         for (text, keysyms) in crate::wayland::ibuscommit::runs(keysyms) {
             let committed = text.is_some_and(|text| {
-                host.sync_host_input();
-                crate::wayland::ibuscommit::commit(&text)
+                use crate::wayland::ibuscommit::{LIMIT, MARKS, commit};
+                let until = Instant::now() + LIMIT;
+                host.sync_host_input(&MARKS, until)
+                    .ok_or_else(|| "the desktop does not take its input in".to_string())
+                    .and_then(|marks| commit(&text, marks, until))
                     .inspect_err(|e| eprintln!("[HostCapture] Text not committed: {e}."))
                     .is_ok()
             });

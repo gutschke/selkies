@@ -2097,11 +2097,18 @@ impl HostSession {
         }
     }
 
-    /// Have `done` hear once the host took in all libei input before, or let it go where there is
-    /// no libei.
-    pub fn sync_input(&self, done: std::sync::mpsc::Sender<()>) {
+    /// Have `done` hear once the host took in all libei input before, with the keys (evdev) its
+    /// layout has for `keysyms`, or let it go where there is no libei.
+    pub fn sync_input(&self, keysyms: &'static [u32], done: std::sync::mpsc::Sender<Vec<u32>>) {
         if let Some(live) = self.portal_ei() {
-            live.ei.as_ref().unwrap().sync(done);
+            live.ei.as_ref().unwrap().sync(keysyms, done);
+        }
+    }
+
+    /// Press and release `keys` (evdev) through libei, behind all input before.
+    pub fn tap_keys(&self, keys: Vec<u32>) {
+        if let Some(live) = self.portal_ei() {
+            live.ei.as_ref().unwrap().tap(keys);
         }
     }
 
