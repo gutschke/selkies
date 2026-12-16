@@ -11150,14 +11150,28 @@ impl ScreenCapture {
         .map_err(Error::Capture)
     }
 
+    /// Let the session of a directly driven Mutter (`PIXELFLUX_MUTTER_DIRECT`) carry the clipboard
+    /// from now on. Until then that session never has its clipboard enabled, and the
+    /// `clipboard_*_app` calls find nothing and refuse to write; the other app compositors, whose
+    /// clipboard is reached per call, need no leave.
+    pub fn allow_app_clipboard(&self) {
+        crate::wayland::mutterclip::allow();
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     pub fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, Error> {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::types().map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::list_types(&app_socket_path(display)?)).map_err(Error::Capture)
     }
 
     /// The app compositor selection's payload for `mime`, or None when nothing is
     /// copied or the selection does not offer that mime.
     pub fn clipboard_read_app(&self, display: &str, mime: &str) -> Result<Option<Vec<u8>>, Error> {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::read(mime).map_err(Error::Capture);
+        }
         let data = (crate::wayland::dcclient::read(&app_socket_path(display)?, mime))
             .map_err(Error::Capture)?;
         Ok(data)
@@ -11170,6 +11184,9 @@ impl ScreenCapture {
         display: &str,
         entries: Vec<(String, Vec<u8>)>,
     ) -> Result<(), Error> {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::write(entries).map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::write(&app_socket_path(display)?, entries))
             .map_err(Error::Capture)
     }
@@ -11183,16 +11200,25 @@ impl ScreenCapture {
         } else {
             0.0
         });
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::served(after, timeout);
+        }
         crate::wayland::dcclient::served(after, timeout)
     }
 
     /// Drop the app compositor's selection.
     pub fn clipboard_clear_app(&self, display: &str) -> Result<(), Error> {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::clear().map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::clear(&app_socket_path(display)?)).map_err(Error::Capture)
     }
 
     /// Stop the selection watch for `display` (no-op without one).
     pub fn clipboard_unwatch_app(&self, display: &str) {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::unwatch();
+        }
         if let Ok(path) = app_socket_path(display) {
             crate::wayland::dcclient::unwatch(&path);
         }
@@ -11672,6 +11698,10 @@ impl ScreenCapture {
         display: &str,
         watch: Arc<dyn crate::sink::SelectionWatch>,
     ) -> Result<(), Error> {
+        if crate::wayland::portal::mutter_direct() {
+            crate::wayland::mutterclip::watch(watch);
+            return Ok(());
+        }
         crate::wayland::dcclient::watch(&app_socket_path(display)?, watch).map_err(Error::Capture)
     }
 }
@@ -11742,6 +11772,7 @@ pub fn shutdown() {
     *PENDING_CURSOR_CALLBACK.lock().unwrap() = None;
     crate::x11::cursor::shutdown();
     crate::wayland::dcclient::unwatch_all();
+    crate::wayland::mutterclip::unwatch();
     let x11: Vec<Arc<crate::x11::Controls>> = live_x11().lock().unwrap().iter().cloned().collect();
     for c in &x11 {
         c.stop.store(true, Ordering::Relaxed);
