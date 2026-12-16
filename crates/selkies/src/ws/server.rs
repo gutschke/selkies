@@ -3397,8 +3397,26 @@ impl WsService {
         display_id: String,
         mut rx: broadcast::Receiver<Arc<FrameBatch>>,
     ) {
+        let mut check = tokio::time::interval(Duration::from_secs(1));
+        let (mut captured, mut silent) = (false, 0);
         loop {
-            let batch = match rx.recv().await {
+            let received = tokio::select! {
+                received = rx.recv() => received,
+                _ = check.tick(), if Self::is_wayland() && silent < 2 => {
+                    // A capture whose host compositor is gone ends without a word, and a page
+                    // would keep its last picture. Two readings apart, since a rebuild passes
+                    // through the same state.
+                    let alive = self.capture_of(&display_id).is_some_and(|c| c.is_capturing());
+                    captured |= alive;
+                    silent = if alive || !captured { 0 } else { silent + 1 };
+                    if silent == 2 {
+                        warn!(target: "ws", "The capture of '{display_id}' ended by itself; telling its clients.");
+                        self.tell_everyone("DESKTOP_LOST").await;
+                    }
+                    continue;
+                }
+            };
+            let batch = match received {
                 Ok(batch) => batch,
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     debug!(target: "ws", "Fan-out for '{display_id}' fell {missed} frames behind; asking for a key frame.");

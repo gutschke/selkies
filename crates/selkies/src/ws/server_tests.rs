@@ -3526,6 +3526,49 @@ async fn a_lone_wayland_resize_in_its_process() {
     );
 }
 
+/// How often a page hears that the desktop is lost once its capture has ended by itself, after
+/// hearing nothing of it while the capture ran.
+async fn lost_after_a_dead_capture() -> usize {
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    let capture = rig.primary_capture();
+    assert!(capture.is_capturing_now());
+    let lost = |texts: Vec<String>| texts.iter().filter(|t| *t == "DESKTOP_LOST").count();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(lost(page.texts().await), 0, "a running capture is no loss");
+    capture.die();
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    lost(page.texts().await)
+}
+
+#[tokio::test]
+#[ignore = "run by a_wayland_capture_that_ends_by_itself_is_told_once, in a process of its own"]
+async fn a_dead_wayland_capture_in_its_process() {
+    if !crate::session_screens::testing::isolated() {
+        return;
+    }
+    crate::settings::install(crate::settings::Settings::parse(
+        &["--wayland=true".to_string()],
+        &|_| None,
+    ));
+    assert_eq!(lost_after_a_dead_capture().await, 1);
+}
+
+#[test]
+fn a_wayland_capture_that_ends_by_itself_is_told_once() {
+    crate::session_screens::testing::run_isolated(
+        "ws::server_tests::a_dead_wayland_capture_in_its_process",
+        &[],
+    );
+}
+
+#[tokio::test]
+async fn an_x11_capture_that_ends_is_told_to_nobody() {
+    assert_eq!(lost_after_a_dead_capture().await, 0);
+}
+
 /// A pass that laid the display out at its old size is in flight when the resize arrives.
 #[tokio::test]
 #[ignore = "run by a_lone_wayland_resize_during_a_pass_is_the_size_kept, in a process of its own"]

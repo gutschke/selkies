@@ -51,6 +51,7 @@
 //! place, and the portal stream is asked for at most the capture's rate so no frame is
 //! produced only to be dropped.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -2645,6 +2646,48 @@ pub(crate) struct PortalLive {
     ei: Option<EiInjector>,
 }
 
+/// How many opens in a row may fail before a direct session counts as lost, and the pause
+/// between two.
+const REOPEN_FAILURES: u32 = 3;
+const REOPEN_PAUSE: Duration = Duration::from_millis(250);
+/// How many times Mutter may end a direct session within `CLOSED_WINDOW` before it stays ended.
+const CLOSED_LIMIT: usize = 8;
+const CLOSED_WINDOW: Duration = Duration::from_secs(60);
+/// How long a display may want a direct session and have none, a bus call that hangs included.
+const MISSING_LIMIT: Duration = Duration::from_secs(12);
+
+/// What bounds the reopening of a direct session that Mutter ended or refused.
+#[derive(Default)]
+struct Reopens {
+    failed: u32,
+    closed: VecDeque<Instant>,
+}
+
+impl Reopens {
+    /// Mutter ended the session: whether another may be opened.
+    fn closed(&mut self, at: Instant) -> bool {
+        self.closed.push_back(at);
+        while self
+            .closed
+            .front()
+            .is_some_and(|&t| at.duration_since(t) > CLOSED_WINDOW)
+        {
+            self.closed.pop_front();
+        }
+        self.closed.len() < CLOSED_LIMIT
+    }
+
+    /// An open failed: whether to try again.
+    fn failed(&mut self) -> bool {
+        self.failed += 1;
+        self.failed < REOPEN_FAILURES
+    }
+
+    fn opened(&mut self) {
+        self.failed = 0;
+    }
+}
+
 #[derive(Default)]
 struct PortalInner {
     /// Whether the consumer wants the cursor painted into the frames; none until the first
@@ -2658,6 +2701,7 @@ struct PortalInner {
     /// Whether a session should be open: always for a host's monitors, only while its
     /// display captures for a virtual monitor.
     wanted: bool,
+    reopens: Reopens,
 }
 
 /// Session-wide portal state: the session thread opens (and, when the host's monitors are to
@@ -2670,6 +2714,8 @@ pub(crate) struct PortalCtl {
     devices: u32,
     /// The session selects one virtual monitor, which exists only while the session does.
     virtual_src: bool,
+    /// The session is Mutter's own (`mutter_direct`), reopened when Mutter ends it.
+    direct: bool,
 }
 
 impl PortalCtl {
@@ -2695,6 +2741,7 @@ impl PortalCtl {
             capture,
             devices,
             virtual_src,
+            direct: virtual_src && portal::mutter_direct(),
         });
         let worker = ctl.clone();
         let _ = std::thread::Builder::new()
@@ -2743,6 +2790,28 @@ impl PortalCtl {
         }
         inner.live = None;
         self.changed.notify_all();
+    }
+
+    /// Mutter ended the session of `epoch`: the session thread opens another while the display
+    /// still wants one, and the display's capture follows it. A session already replaced or
+    /// closed here is none of its business; one that keeps ending is lost.
+    fn session_ended(&self, epoch: u64) {
+        let old = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.live.as_ref().is_none_or(|l| l.epoch != epoch) {
+                return;
+            }
+            let old = inner.live.take();
+            if inner.reopens.closed(Instant::now()) {
+                eprintln!("[HostCapture] Mutter ended the session; opening another.");
+            } else {
+                eprintln!("[HostCapture] session lost: Mutter keeps ending it");
+                inner.dead = Some("Mutter keeps ending the session".into());
+            }
+            self.changed.notify_all();
+            old
+        };
+        drop(old);
     }
 
     fn close(&self) {
@@ -2851,8 +2920,9 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
         // A host that grants the screen but refuses the input devices answers the whole request as
         // a refusal, so asking again for capture alone is what turns that into a session with
         // video and no injection, rather than no session at all.
+        // Mutter's own API refuses no device, so there a failure is the session's.
         let opened = match open(ctl.devices) {
-            Err(e) if ctl.capture && ctl.devices != 0 => {
+            Err(e) if ctl.capture && ctl.devices != 0 && !ctl.direct => {
                 eprintln!(
                     "[HostCapture] portal refused keyboard and pointer ({e}); capturing without them."
                 );
@@ -2860,8 +2930,18 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
             }
             other => other,
         };
+        // Prefer libei where the backend offers it: the injector is kept only once its
+        // handshake binds a device, and a successful ConnectToEIS makes the session
+        // refuse the Notify* methods, so the choice stands for the session's life. The
+        // handshake waits on the host, so it runs outside the lock the compositor thread reads.
+        let opened = opened.map(|(session, core)| {
+            let ei = (session.devices != 0 && session.eis_capable())
+                .then(|| open_eis(&session))
+                .flatten();
+            (session, core, ei)
+        });
         let mut inner = ctl.inner.lock().unwrap();
-        if !inner.wanted || inner.closed {
+        if !inner.wanted || inner.closed || inner.dead.is_some() {
             // The display went idle, or the host session ended, while the portal answered:
             // the session closes outside the lock, taking a virtual monitor nothing reads.
             drop(inner);
@@ -2869,17 +2949,12 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
             continue;
         }
         match opened {
-            Ok((session, core)) => {
+            Ok((session, core, ei)) => {
                 inner.epoch += 1;
+                inner.reopens.opened();
                 if session.restore_token.is_some() {
                     inner.restore_token.clone_from(&session.restore_token);
                 }
-                // Prefer libei where the backend offers it: the injector is kept only once its
-                // handshake binds a device, and a successful ConnectToEIS makes the session
-                // refuse the Notify* methods, so the choice stands for the session's life.
-                let ei = (session.devices != 0 && session.eis_capable())
-                    .then(|| open_eis(&session))
-                    .flatten();
                 println!(
                     "[HostCapture] portal session open: {} stream(s), devices {}{}, cursor {}, input via {}.",
                     session.streams.len(),
@@ -2917,6 +2992,15 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                     epoch: inner.epoch,
                     ei,
                 }));
+            }
+            Err(e) if ctl.direct => {
+                eprintln!("[HostCapture] virtual monitor session failed: {e}");
+                if inner.reopens.failed() {
+                    drop(inner);
+                    std::thread::sleep(REOPEN_PAUSE);
+                    continue;
+                }
+                inner.dead = Some(e);
             }
             Err(e) if ctl.virtual_src => {
                 eprintln!("[HostCapture] virtual monitor session failed: {e}");
@@ -2988,6 +3072,7 @@ fn portal_capture_loop(
     let mut origin = (0, 0);
     let mut stream: Option<(PwStream, u64)> = None;
     let mut warned_unshared = false;
+    let mut missing: Option<Instant> = None;
     loop {
         let first = match from_main.recv_timeout(Duration::from_millis(100)) {
             Ok(m) => Some(m),
@@ -3042,14 +3127,32 @@ fn portal_capture_loop(
                 }
             }
         }
+        if let Some(l) = ctl.live()
+            && l.session.ended()
+        {
+            ctl.session_ended(l.epoch);
+        }
         let live = ctl.live();
         if let Some((_, epoch)) = &stream
             && live.as_ref().is_none_or(|l| l.epoch != *epoch)
         {
             stream = None;
         }
-        let Some(w) = want else { continue };
-        let Some(live) = live else { continue };
+        let Some(w) = want else {
+            missing = None;
+            continue;
+        };
+        let Some(live) = live else {
+            if ctl.dead() {
+                return Err("the session is lost".into());
+            }
+            if ctl.direct && missing.get_or_insert_with(Instant::now).elapsed() > MISSING_LIMIT {
+                ctl.mark_dead(format!("output {index}: Mutter opens no session"));
+                return Err("Mutter opens no session".into());
+            }
+            continue;
+        };
+        missing = None;
         let Some(core) = live.core.as_ref() else {
             continue;
         };
@@ -4587,6 +4690,40 @@ mod tests {
         let mut dst = vec![0u8; 8];
         convert_shm_row(&src, &mut dst, 4, true);
         assert_eq!(dst, vec![2, 1, 0, 3, 6, 5, 4, 7]);
+    }
+
+    /// Quick presses of GNOME's stop button are each answered by a new session; a host that ends
+    /// every session as it opens is not asked for ever.
+    #[test]
+    fn a_session_mutter_ends_is_reopened_a_bounded_number_of_times() {
+        let start = Instant::now();
+        let mut r = Reopens::default();
+        for i in 0..CLOSED_LIMIT as u64 - 1 {
+            assert!(r.closed(start + Duration::from_secs(i)), "press {i}");
+        }
+        assert!(!r.closed(start + Duration::from_secs(CLOSED_LIMIT as u64)));
+
+        let mut r = Reopens::default();
+        for i in 0..50 {
+            assert!(
+                r.closed(start + CLOSED_WINDOW / 4 * i),
+                "a press every quarter of the window is no loop"
+            );
+        }
+    }
+
+    /// Failed opens count in a row: one that succeeds starts the count again.
+    #[test]
+    fn a_session_mutter_refuses_is_given_up_after_a_few_tries() {
+        let mut r = Reopens::default();
+        for _ in 1..REOPEN_FAILURES {
+            assert!(r.failed());
+        }
+        r.opened();
+        for _ in 1..REOPEN_FAILURES {
+            assert!(r.failed());
+        }
+        assert!(!r.failed());
     }
 
     /// A grown display's session asks for the cursor metadata whatever the page wants, so a

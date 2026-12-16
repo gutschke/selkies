@@ -37,9 +37,10 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use zbus::export::futures_core::Stream;
+use zbus::proxy::SignalStream;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
@@ -88,6 +89,9 @@ struct MutterDirect {
     remote: Option<Proxy<'static>>,
     screencast: Proxy<'static>,
     stream: String,
+    /// Mutter's `Closed` on the session that drives the pair: the remote-desktop one where there
+    /// is one, since a screen-cast session linked to it announces no end of its own.
+    closed: Option<Mutex<SignalStream<'static>>>,
 }
 
 /// A portal cursor mode bit as Mutter's `cursor-mode` value (hidden 0, embedded 1, metadata 2).
@@ -530,6 +534,7 @@ impl PortalSession {
             remote: remote.clone(),
             screencast: screencast.clone(),
             stream: String::new(),
+            closed: None,
         });
         let mut options = Options::new();
         opt_u32(
@@ -549,8 +554,15 @@ impl PortalSession {
             .receive_signal("PipeWireStreamAdded")
             .await
             .map_err(|e| e.to_string())?;
+        let closed = remote
+            .as_ref()
+            .unwrap_or(&screencast)
+            .receive_signal("Closed")
+            .await
+            .map_err(|e| e.to_string())?;
         if let Some(d) = self.direct.as_mut() {
             d.stream = stream.to_string();
+            d.closed = Some(Mutex::new(closed));
         }
         match &remote {
             Some(rd) => rd.call::<_, _, ()>("Start", &()).await,
@@ -976,6 +988,18 @@ impl PortalSession {
 }
 
 impl PortalSession {
+    /// Whether Mutter has ended a direct session, as its "stop" button in GNOME's top bar does:
+    /// the stream then only pauses, so nothing else says so. Never true of a portal session.
+    pub fn ended(&self) -> bool {
+        let Some(closed) = self.direct.as_ref().and_then(|d| d.closed.as_ref()) else {
+            return false;
+        };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        Pin::new(&mut *closed.lock().unwrap())
+            .poll_next(&mut cx)
+            .is_ready()
+    }
+
     /// Close the session on the portal, if one was created; a direct session stops Mutter's,
     /// which removes its virtual monitor.
     async fn close(&self) {
