@@ -95,7 +95,9 @@ to 13 or higher. Protocol clients form fallback ladders that bind the newest arc
 zwlr-data-control in dcclient, Mutter's RemoteDesktop session in mutterclip where it is driven directly) and exist to keep selkies' Wayland path subprocess-free — they replace wtype/wl-copy
 style forks, so extend them in-process rather than shelling out. A nested KWin session forwards no delta from its host
 seat, so relative pointer motion reaches it through `org_kde_kwin_fake_input` on the app compositor socket
-(`wayland/ficlient.rs`); wlroots sessions take the seat's `zwp_relative_pointer_v1` as before. Update the translations as well (and write/update additional entries if necessary) as necessary.
+(`wayland/ficlient.rs`); wlroots sessions take the seat's `zwp_relative_pointer_v1` as before. Mutter lends neither
+a keymap nor a text protocol, and a paste in place of typing can insert what somebody selected, so text for it is typed
+on the keys of its active layout, and a character those lack is left out (`wayland/eiclient.rs`). Update the translations as well (and write/update additional entries if necessary) as necessary.
 A defect that predates the change you are making is still in scope: finding it does not make it someone else's,
 and "pre-existing" is not a reason to leave it. Fix it, or say precisely what is broken, what you ruled out, and
 what you would do next. The same applies to a failure you cannot reproduce yet -- narrow it until it is either

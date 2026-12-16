@@ -971,6 +971,13 @@ pub enum ThreadCommand {
     GetKeyboardState {
         reply: std::sync::mpsc::Sender<(Vec<u32>, u32)>,
     },
+    /// Type characters, by keysym, on the keys the host compositor's own layout has for them,
+    /// behind every key injected before; replies with how many it has none for, or hangs up where
+    /// no host session can type.
+    TypeHostText {
+        keysyms: Vec<u32>,
+        dropped: std::sync::mpsc::Sender<usize>,
+    },
     /// Ack once the events of every previously queued command went out on the clients'
     /// sockets, for a caller that next reaches a client by another path (KWin's fake input).
     SyncSeat {
@@ -8346,6 +8353,11 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     .unwrap_or_default();
                 let _ = reply.send((pressed, mods));
             }
+            ThreadCommand::TypeHostText { keysyms, dropped } => {
+                if let Some(host) = &state.host {
+                    host.type_text(keysyms, dropped);
+                }
+            }
             ThreadCommand::SyncSeat { reply } => {
                 let _ = state.dh.flush_clients();
                 let _ = reply.send(());
@@ -9837,6 +9849,17 @@ impl Compositor {
             .unwrap_or(false))
     }
 
+    /// Type characters, by keysym, on the keys the host compositor's layout has for them; how many
+    /// it has none for.
+    pub fn type_host_text(&self, keysyms: Vec<u32>) -> Result<usize, Error> {
+        let (dropped, answer) = std::sync::mpsc::channel::<usize>();
+        self.send(ThreadCommand::TypeHostText { keysyms, dropped })
+            .map_err(|e| Error::Compositor(format!("Failed to type text: {e}")))?;
+        answer
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| Error::Unavailable("the host session types no text".into()))
+    }
+
     /// Wait until the events of the input injected before this went out on the clients'
     /// sockets, at most 2 s.
     pub fn sync_seat(&self) -> Result<(), Error> {
@@ -10999,6 +11022,16 @@ impl ScreenCapture {
             )),
             Err(e) => Err(Error::Capture(e)),
         }
+    }
+
+    /// Type characters, by keysym, into a directly driven Mutter, each on the key its active
+    /// layout has for it; how many it has none for, which are left out, since nothing Mutter
+    /// offers can type those. [`Error::Unavailable`], with nothing typed, without its EIS socket.
+    /// Blocking.
+    pub fn type_keysyms_mutter(&self, keysyms: &[u32]) -> Result<usize, Error> {
+        running_compositor()
+            .ok_or_else(|| Error::Unavailable("no compositor runs".into()))?
+            .type_host_text(keysyms.to_vec())
     }
 
     /// Scale the app compositor's `index`-th screen, so its applications draw

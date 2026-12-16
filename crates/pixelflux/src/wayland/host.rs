@@ -2010,6 +2010,14 @@ impl HostSession {
         });
     }
 
+    /// Type characters, by keysym, on the keys the host's own layout has for them, through libei;
+    /// `dropped` hears how many had none, or is let go unanswered where there is no libei.
+    pub fn type_text(&self, keysyms: Vec<u32>, dropped: std::sync::mpsc::Sender<usize>) {
+        if let Some(live) = self.portal_ei() {
+            live.ei.as_ref().unwrap().text(keysyms, dropped);
+        }
+    }
+
     /// Run `f` with the portal session while one is live.
     fn with_portal(&self, f: impl FnOnce(&PortalSession)) {
         if let Some(live) = self.portal.as_ref().and_then(|c| c.live()) {
@@ -3044,7 +3052,7 @@ fn open_eis(session: &PortalSession) -> Option<EiInjector> {
             return None;
         }
     };
-    match EiInjector::spawn(fd) {
+    match EiInjector::spawn(fd, portal::mutter_direct()) {
         Ok(ei) => Some(ei),
         Err(e) => {
             eprintln!(
