@@ -53,7 +53,8 @@
 //! Outbound, a copy is announced to every connected controller and collaborator, never a
 //! viewer, in frames sized for latency rather than capacity ([`outbound::CHUNK_SIZE`]) through
 //! the host's bulk gauge; a newer copy supersedes one still crossing the link, which then gets
-//! no further chunks. A client's fetch (`cr`) is answered to that client alone behind a
+//! no further chunks, and a program that keeps copying is held to two copies a second
+//! ([`monitor`]). A client's fetch (`cr`) is answered to that client alone behind a
 //! `clipboard_reply` tag and is neither superseded nor supersedes. Inbound, a multipart
 //! transfer is bounded in declared and accumulated size ([`verbs::MULTIPART_MAX_BYTES`]).
 //!
@@ -467,6 +468,8 @@ struct State {
     /// Bytes this server last wrote to the session clipboard, pending the one
     /// selection-change edge that write raises; spent there.
     self_write: Option<Bytes>,
+    /// How many times this server wrote the session clipboard.
+    writes: u64,
     /// The PNG still being made for a client's image, which a paste waits for; set once done.
     png_beside: Option<watch::Receiver<bool>>,
     /// The capture compositor's last delivered selection, for on-demand reads: the compositor
@@ -691,6 +694,11 @@ impl Clipboard {
     /// The baseline, as the monitor and the request paths compare against it.
     fn baseline(&self) -> Option<Bytes> {
         self.state.lock().last_bytes.clone()
+    }
+
+    /// How many times this server wrote the session clipboard.
+    fn client_writes(&self) -> u64 {
+        self.state.lock().writes
     }
 
     /// Set the change baseline to a payload the session now holds.
@@ -1056,6 +1064,7 @@ impl Clipboard {
             st.last_bytes = Some(reads_back.bytes.clone());
             st.last_mime = Some(reads_back.mime.clone());
             st.self_write = Some(reads_back.bytes);
+            st.writes += 1;
             if !from_png {
                 st.png_beside = None;
             }

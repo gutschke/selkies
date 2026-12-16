@@ -13,7 +13,10 @@
 //! broadcast runs beside the loop rather than inside it: a multi-megabyte payload takes
 //! seconds to cross a link, and a copy made meanwhile has to reach the clients as it happens,
 //! superseding the one still in flight, since a client writes its local clipboard only while
-//! the user is still there to allow it. The first consumer after a consumer-less stretch gets
+//! the user is still there to allow it. A program that keeps copying is held to one copy per
+//! [`BURST_GAP`], read and sent as the selection stands by then, so the first copy of a burst goes
+//! out at once and the last one always goes out, while a secret, its retraction, and the first
+//! change after a client's write are never held. The first consumer after a consumer-less stretch gets
 //! the current selection once, since change events during that stretch were skipped.
 //!
 //! The compositor sink is armed once per monitor start, never on an idle timeout: pixelflux
@@ -34,7 +37,7 @@ use std::time::Duration;
 
 use log::{debug, error, info, warn};
 
-use super::{Clipboard, Delivery, Entry, Payload, X11Monitor, native_payload};
+use super::{Clipboard, Delivery, Entry, Payload, SECRET_HINTS, X11Monitor, native_payload};
 
 /// A tick of the loop: the longest any rung waits for an event before it looks around.
 const TICK: Duration = Duration::from_secs(2);
@@ -45,6 +48,11 @@ const APP_WATCH_RETRY_INITIAL: Duration = Duration::from_millis(100);
 /// treating the selection as genuinely empty.
 const REREAD_ATTEMPTS: u32 = 2;
 const REREAD_DELAY: Duration = Duration::from_millis(250);
+/// The shortest time from one copy sent to the next one read. A client hands each copy on to its own
+/// machine, where every one costs the same whatever its size, so a program copying many times a
+/// second would slow down that machine as well as the link. Short, since the last copy of a burst
+/// waits this long at most, and a client writes its local clipboard only while its page has focus.
+pub(super) const BURST_GAP: Duration = Duration::from_millis(500);
 
 /// Double `wait` up to [`TICK`].
 fn next_backoff(wait: Duration) -> Duration {
@@ -57,6 +65,20 @@ struct Pass {
     changed: bool,
     from_edge: bool,
     native: Option<Vec<Entry>>,
+}
+
+/// The copy sent last: until when the next one is held, and how many writes clients had made when
+/// it was read.
+struct Burst {
+    until: tokio::time::Instant,
+    writes: u64,
+}
+
+/// Whether the flavors named mark their copy secret.
+fn names_secret<'a>(mimes: impl IntoIterator<Item = &'a String>) -> bool {
+    mimes
+        .into_iter()
+        .any(|m| SECRET_HINTS.contains(&m.as_str()))
 }
 
 impl Clipboard {
@@ -208,6 +230,60 @@ impl Clipboard {
         }
     }
 
+    /// Hold `pass` until `burst` lets the next copy go, taking in the changes that follow
+    /// meanwhile, so one read and one send stand for all of them.
+    ///
+    /// A secret ends the hold, where the rung names the flavors before they are read. So does a
+    /// change after a client's write, since what the write left to settle (its own edge, the PNG
+    /// still being made for it) is judged by what the session holds now. A delivery from before
+    /// such a write is dropped, for the session no longer holds it.
+    ///
+    /// Returns whether a later delivery took the place of the one `pass` came with.
+    async fn hold_burst(
+        &self,
+        pass: &mut Pass,
+        burst: &Burst,
+        native: Option<&Delivery<Vec<Entry>>>,
+        watch: Option<&Delivery<Vec<String>>>,
+    ) -> bool {
+        let mut replaced = false;
+        loop {
+            let left = burst
+                .until
+                .saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let secret = if let (Some(_), Some(queue)) = (&pass.native, native) {
+                let Some(entries) = queue.recv(left).await else {
+                    continue;
+                };
+                let secret = names_secret(entries.iter().map(|(m, _)| m));
+                pass.native = Some(entries);
+                replaced = true;
+                secret
+            } else if let Some(queue) = watch {
+                let Some(mimes) = queue.recv(left).await else {
+                    continue;
+                };
+                pass.from_edge |= !mimes.is_empty();
+                names_secret(&mimes)
+            } else {
+                // The X11 monitor keeps its signal raised until it is taken.
+                tokio::time::sleep(left).await;
+                continue;
+            };
+            if secret || self.client_writes() != burst.writes {
+                return replaced;
+            }
+        }
+        if pass.native.is_some() && self.client_writes() != burst.writes {
+            pass.native = None;
+            pass.changed = false;
+        }
+        replaced
+    }
+
     /// Run the outbound clipboard monitor until `stop`. A mode switch stops the running
     /// monitor and starts the replacement immediately, so the singleton guard waits briefly
     /// for the stopped loop to unwind instead of refusing, which would leave the session with
@@ -255,6 +331,8 @@ impl Clipboard {
         let mut had_consumers = false;
         let mut reread_pending = 0u32;
         let mut secret_out = false;
+        let mut secret_named = false;
+        let mut burst: Option<Burst> = None;
         while self.running.load(Ordering::Relaxed) {
             let separate = wayland && self.has_separate_app_compositor();
             let host_bridge = separate && self.host_xwayland_bridge().await.is_some();
@@ -300,7 +378,10 @@ impl Clipboard {
             if wayland && (!separate || host_bridge) && x11.is_none() {
                 x11 = self.ensure_x11_monitor().await;
             }
-            let pass = if first_pass {
+            if reread_pending == 0 {
+                secret_named = false;
+            }
+            let mut pass = if first_pass {
                 first_pass = false;
                 Pass {
                     changed: true,
@@ -418,11 +499,14 @@ impl Clipboard {
                 tokio::select! {
                     item = queue.recv(TICK) => match item {
                         // No mimes is a cleared selection: nothing to settle and re-read.
-                        Some(mimes) => Pass {
-                            changed: true,
-                            from_edge: !mimes.is_empty(),
-                            native: None,
-                        },
+                        Some(mimes) => {
+                            secret_named = names_secret(&mimes);
+                            Pass {
+                                changed: true,
+                                from_edge: !mimes.is_empty(),
+                                native: None,
+                            }
+                        }
                         None => {
                             // A watch on a dead compositor never fires again; a dead socket drops
                             // the detection so the loop re-arms.
@@ -495,13 +579,34 @@ impl Clipboard {
             }
             // Taken here, not at the comparison: a delivery dropped for want of consumers
             // still spends the arm's staged read.
-            let staged = pass.native.is_some() && std::mem::replace(&mut wl_native_armed, false);
+            let mut staged =
+                pass.native.is_some() && std::mem::replace(&mut wl_native_armed, false);
+            if let Some(entries) = &pass.native {
+                secret_named = names_secret(entries.iter().map(|(m, _)| m));
+            }
+            if pass.changed
+                && !secret_named
+                && let Some(last) = burst
+                    .take()
+                    .filter(|last| last.writes == self.client_writes())
+            {
+                let native = wl_native_queue.as_deref();
+                let watch = app_watch.as_ref().map(|(queue, _)| &**queue);
+                let watch = watch.filter(|_| x11.is_none());
+                if self.hold_burst(&mut pass, &last, native, watch).await {
+                    staged = false;
+                }
+                if !self.running.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
             let has_consumers = self.host.has_consumers();
             let changed = pass.changed || (has_consumers && !had_consumers);
             had_consumers = has_consumers;
             if !changed || !has_consumers {
                 continue;
             }
+            let writes = self.client_writes();
             let use_binary = self.policy().binary;
             let current: Option<Payload> = if let Some(entries) = &pass.native {
                 native_payload(entries, use_binary)
@@ -520,8 +625,13 @@ impl Clipboard {
             } else {
                 self.read(use_binary).await
             };
-            let mut current = current;
-            if current.is_none() && pass.from_edge {
+            // Text with nothing in it is no copy to paste, and a client told of it would empty its
+            // own clipboard: an owner that has not settled reads like that. Only a secret goes
+            // out empty, as its retraction.
+            let mut current = current.filter(|p| p.secret || !p.is_empty());
+            if current.is_some() {
+                reread_pending = 0;
+            } else if pass.from_edge {
                 reread_pending = REREAD_ATTEMPTS;
             }
             if current.is_none() && secret_out && reread_pending == 0 {
@@ -557,6 +667,10 @@ impl Clipboard {
                 }
                 self.set_baseline(&payload);
                 secret_out = payload.secret && !payload.is_empty();
+                burst = (!payload.secret).then(|| Burst {
+                    until: tokio::time::Instant::now() + BURST_GAP,
+                    writes,
+                });
                 let me = self.clone();
                 tokio::spawn(async move { me.send(payload, None, None).await });
             }
