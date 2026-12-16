@@ -21,8 +21,12 @@ struct Daemon {
     answer: u32,
     /// The focus goes with the `n`-th question after the name.
     leaves: Option<u32>,
+    /// It goes to another window at once.
+    returns: bool,
     /// It answers nothing.
     stuck: bool,
+    /// It gets stuck behind a text.
+    jams: bool,
     /// The marks are registered, and the engine tells of them.
     registered: bool,
     tells: bool,
@@ -122,13 +126,16 @@ async fn answer_calls(sock: UnixStream, state: Shared) -> Option<()> {
                 continue;
             }
             "NameHasOwner" => {
-                let left = {
+                let (left, returns) = {
                     let mut d = state.lock().unwrap();
                     d.leaves = d.leaves.and_then(|n| n.checked_sub(1));
-                    d.leaves == Some(0)
+                    (d.leaves == Some(0), d.returns)
                 };
                 if left {
                     tell(&conn, "FocusOut", &path(SHELL)).await;
+                }
+                if left && returns {
+                    tell(&conn, "FocusIn", &path(SHELL)).await;
                 }
                 reply().build(&true)
             }
@@ -196,6 +203,7 @@ async fn answer_calls(sock: UnixStream, state: Shared) -> Option<()> {
                 };
                 let mut d = state.lock().unwrap();
                 d.seen.push(s.to_string());
+                d.stuck |= d.jams;
                 d.dropped += u32::from(std::mem::replace(&mut d.open, true));
                 continue;
             }
@@ -323,7 +331,9 @@ fn an_engine_without_marks_is_waited_for_no_more_after_pauses() {
         let start = Instant::now();
         assert_eq!(type_into(&mut ibus, &daemon, "é"), Ok(None));
         *took = start.elapsed();
+        let start = Instant::now();
         ibus.let_go().unwrap();
+        assert!(start.elapsed() < ANSWER / 2, "a text would wait for it");
         std::thread::sleep(HOLD);
     }
     assert!(took[0] >= FOLLOW && took[1] >= FOLLOW, "{took:?}");
@@ -342,6 +352,10 @@ fn a_mark_that_comes_late_leaves_the_window_alive() {
     let shell = Shell::new(&daemon, FOLLOW + ANSWER * 3);
     assert_eq!(shell.commit(&mut ibus, "é"), Ok(None));
     ibus.let_go().unwrap();
+    assert!(ibus.heard().held, "the engine may have it");
+    // None comes from an engine that does not tell, which must not keep the name for good.
+    ibus.freed = Instant::now().checked_sub(OWED);
+    ibus.let_go().unwrap();
     assert!(!ibus.heard().held);
     std::thread::sleep(FOLLOW + ANSWER);
     {
@@ -349,17 +363,16 @@ fn a_mark_that_comes_late_leaves_the_window_alive() {
         assert_eq!(d.seen, ["take", "é", "let go"]);
         assert!(!d.open && !d.deaf, "the mark went to the next picker");
     }
-    // One on its way from the engine is waited for.
+    // One on its way from the engine is waited for, and no longer than it takes.
     let conn = daemon.lock().unwrap().conn.clone().unwrap();
     ibus.take(soon()).unwrap();
     ibus.heard().due = Some(2);
-    let engine = std::thread::spawn(move || {
-        std::thread::sleep(ANSWER / 4);
-        zbus::block_on(press(&conn, &format!("{MARK}2")));
-    });
-    let start = Instant::now();
     ibus.let_go().unwrap();
-    assert!(start.elapsed() >= ANSWER / 4 && engine.is_finished());
+    assert!(ibus.heard().held);
+    zbus::block_on(press(&conn, &format!("{MARK}2")));
+    ibus.round_trip(soon()).unwrap();
+    ibus.let_go().unwrap();
+    assert!(!ibus.heard().held);
     // The name is taken anew with its marks.
     assert_eq!(type_into(&mut ibus, &daemon, "è"), Ok(None));
     assert!(ibus.heard().unsaid == 0 && daemon.lock().unwrap().registered);
@@ -465,6 +478,17 @@ fn a_daemon_that_hangs_is_listened_to() {
     assert!(!d.seen.iter().any(|s| s == "é" || s == "è"), "{:?}", d.seen);
 }
 
+/// Nor does it cost the next text its whole time if it hung behind one that was sent.
+#[test]
+fn a_daemon_that_hangs_behind_a_text_is_not_waited_for_twice() {
+    let worker = Worker::new();
+    worker.ibus.lock().unwrap().jams = true;
+    assert_eq!(worker.commit("é"), Ok(()));
+    let start = Instant::now();
+    assert!(worker.commit("è").is_err());
+    assert!(start.elapsed() < ANSWER * 2, "{:?}", start.elapsed());
+}
+
 /// What waits for an answer leaves nothing behind once it has it.
 #[test]
 fn an_alarm_ends_with_what_it_is_for() {
@@ -513,15 +537,34 @@ fn text_nothing_takes_is_not_sent() {
 /// The focus may go with the text on its way: that is said, and the text not sent again.
 #[test]
 fn text_the_focus_left_behind_is_said() {
+    for question in [3, 4] {
+        let (mut ibus, daemon) = daemon(Some(SHELL), 1);
+        daemon.lock().unwrap().leaves = Some(question);
+        let doubt = type_into(&mut ibus, &daemon, "é").unwrap();
+        assert!(
+            doubt.is_some_and(|why| why.contains("the focus moved")),
+            "{question}"
+        );
+        assert_eq!(daemon.lock().unwrap().seen, ["take", "é"]);
+    }
+}
+
+/// A long text stays with the window it began in.
+#[test]
+fn no_piece_follows_the_focus_to_another_window() {
     let (mut ibus, daemon) = daemon(Some(SHELL), 1);
-    daemon.lock().unwrap().leaves = Some(3);
-    let doubt = type_into(&mut ibus, &daemon, "é").unwrap();
+    ibus.heard().mute = Some(soon());
+    {
+        let mut d = daemon.lock().unwrap();
+        (d.leaves, d.returns) = (Some(5), true);
+    }
+    let doubt = type_into(&mut ibus, &daemon, &"a".repeat(PIECE + 1)).unwrap();
     assert!(doubt.is_some_and(|why| why.contains("the focus moved")));
-    assert_eq!(daemon.lock().unwrap().seen, ["take", "é"]);
+    assert_eq!(daemon.lock().unwrap().seen.len(), 2);
 }
 
 /// The daemon makes whoever has the name part of the keyboard at a shortcut of the user's; a
-/// picker that does not answer, or does not end it, leaves the window deaf.
+/// picker that does not answer, or does not end it, leaves every window deaf.
 #[test]
 fn a_shortcut_of_the_users_leaves_the_keyboard_alive() {
     let (mut ibus, daemon) = daemon(Some(SHELL), 1);

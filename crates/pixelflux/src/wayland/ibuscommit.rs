@@ -33,8 +33,9 @@
 //! A shortcut makes the daemon pass every key no engine took to the picker, and wait for its
 //! answer, until the picker ends that, so [`Ear`] does both whenever it is told, for the user's
 //! own shortcuts too, which have no effect while the name is ours. IBus's picker does not end one
-//! it does not know, and the window would stay deaf: a mark may come long after the text was given
-//! up, so the connection is kept then, and the marks are taken back before the name is.
+//! it does not know, and every window would be deaf, whichever has the focus, until Escape or our
+//! next text. A mark may come long after the text was given up, so the connection is kept then, and
+//! the marks are taken back before the name is.
 //!
 //! Keys, buttons, and scrolling wait behind a text, so it has [`LIMIT`] for everything, and what
 //! was not sent by then never is: the caller has typed in its place what it can. The desktop is
@@ -89,6 +90,8 @@ const SETTLE: Duration = Duration::from_millis(10);
 const REST: Duration = Duration::from_secs(3);
 /// How long the name is kept after a text, for the next.
 const HOLD: Duration = Duration::from_secs(2);
+/// How long the name is kept for a mark that did not come, which the engine may still have.
+const OWED: Duration = Duration::from_secs(10);
 /// How long no mark is sent after the engine left one unsaid: it may have been amid a dead-key
 /// sequence the first time, and tells nothing at all if the next is not said either.
 const MUTE: [Duration; 2] = [HOLD, Duration::from_secs(60)];
@@ -169,13 +172,14 @@ fn serve(requests: &mpsc::Receiver<Request>, mut desktop: Option<Desktop>) {
             // Also when it answers again, for it may have given the name since.
             Err(_) => desktop.as_mut().map_or(Ok(()), |d| d.ibus.let_go()),
         };
-        match done {
+        let late = desktop
+            .as_mut()
+            .is_some_and(|d| std::mem::take(&mut d.ibus.late));
+        if late || done == Err(Failure::Late) {
             // It may still own the name, with a mark on its way, so it is kept.
-            Err(Failure::Late) => {
-                asked = Some((ask_again(desktop.take()), Instant::now() + ANSWER));
-            }
-            Err(Failure::Broken(_)) => desktop = None,
-            _ => {}
+            asked = Some((ask_again(desktop.take()), Instant::now() + ANSWER));
+        } else if matches!(done, Err(Failure::Broken(_))) {
+            desktop = None;
         }
         if let Ok(request) = request {
             let _ = request.reply.send(done.map_err(String::from));
@@ -513,6 +517,10 @@ struct IBus {
     mark: usize,
     /// The daemon was told of the marks since it gave the name.
     registered: bool,
+    /// When the engine was made to forget them.
+    freed: Option<Instant>,
+    /// There was no answer in time behind the last text, which was sent.
+    late: bool,
 }
 
 /// What the daemon has said, taken in and answered as it comes, on a thread of its own.
@@ -664,6 +672,8 @@ impl IBus {
             ear,
             mark: 0,
             registered: false,
+            freed: None,
+            late: false,
         })
     }
 
@@ -731,6 +741,7 @@ impl IBus {
             self.say("PanelExtension", &(off("", false),))?;
             self.say("PanelExtensionRegisterKeys", &(mark_keys(true),))?;
             self.registered = true;
+            self.freed = None;
         }
         self.round_trip(until)
     }
@@ -778,6 +789,7 @@ impl IBus {
         desk: &Desk<'_>,
         mut until: Instant,
     ) -> Result<Option<String>, Failure> {
+        self.late = false;
         self.take(until)?;
         if self.heard().focused {
             self.follow(desk, 1, until)?;
@@ -795,12 +807,17 @@ impl IBus {
                 // release of the first mark is, and the second follows that.
                 until = Instant::now() + LIMIT;
                 if let Err(e) = self.follow(desk, 2, until) {
+                    self.late = e == Failure::Late;
                     return doubt(e.into());
                 }
             }
             {
                 let mut heard = self.heard();
-                heard.left = false;
+                if i == 0 {
+                    heard.left = false;
+                } else if heard.left {
+                    return doubt("the focus moved".into());
+                }
                 if !heard.held || !heard.focused {
                     let why = "nothing with the focus takes input-method text";
                     return match i {
@@ -815,6 +832,7 @@ impl IBus {
                 Ok(()) => {}
             }
             if let Err(e) = self.round_trip(until) {
+                self.late = e == Failure::Late;
                 return doubt(e.into());
             }
             if self.heard().left {
@@ -822,23 +840,30 @@ impl IBus {
             }
         }
         // A click or a shortcut does not pass IBus, so the Shell has to have the text before it.
-        let _ = desk.answer(until);
-        Ok(None)
+        let there = desk.answer(until).and_then(|()| self.round_trip(until));
+        self.late = there == Err(Failure::Late);
+        let left = self.heard().left;
+        Ok(left.then(|| "the focus moved right behind it".into()))
     }
 
+    /// Give the name back, unless a mark is owed that the engine may have: then it is for the
+    /// caller to try again.
     fn let_go(&mut self) -> Result<(), Failure> {
         let until = Instant::now() + ANSWER;
         self.registered = false;
-        // A mark that comes after the name went would leave the window deaf. One the Shell still
-        // has then goes to the program as a key, and one the engine has is waited for.
-        self.say("PanelExtensionRegisterKeys", &(mark_keys(false),))?;
-        self.round_trip(until)?;
-        let due = |heard: &mut Heard| heard.due.is_none().then_some(());
-        match self.ear.wait(until, due) {
-            Err(Failure::Late) => self.heard().due = None,
-            waited => waited?,
+        // A mark that comes after the name went would leave the windows deaf. One the Shell still
+        // has goes to the program as a key from here on.
+        let freed = match self.freed {
+            Some(freed) => freed,
+            None => {
+                self.say("PanelExtensionRegisterKeys", &(mark_keys(false),))?;
+                self.round_trip(until)?;
+                *self.freed.insert(Instant::now())
+            }
+        };
+        if self.heard().due.is_some() && freed.elapsed() < OWED {
+            return Ok(());
         }
-        let until = Instant::now() + ANSWER;
         self.say("PanelExtension", &(off("", false),))?;
         self.ask("ReleaseName", &(PICKER,), until)?;
         // The daemon may say that the name went after it has answered.
@@ -846,6 +871,7 @@ impl IBus {
         let mut heard = self.heard();
         heard.held = false;
         heard.focused = false;
+        heard.due = None;
         Ok(())
     }
 }
