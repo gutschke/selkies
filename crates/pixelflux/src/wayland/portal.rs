@@ -1115,6 +1115,12 @@ impl PortalSession {
             .is_ready()
     }
 
+    /// Mutter's own remote-desktop session behind a direct one, which carries the clipboard
+    /// (`mutterclip`). None for a portal session, and for a direct one that drives no input.
+    pub fn mutter_remote(&self) -> Option<Proxy<'static>> {
+        self.direct.as_ref()?.remote.clone()
+    }
+
     /// Close the session on the portal, if one was created; a direct session stops Mutter's,
     /// which removes its virtual monitor.
     async fn close(&self) {

@@ -316,6 +316,8 @@ struct FakeCompositor {
     /// What `set_clipboard` offered, per call.
     offers: Mutex<Vec<(Vec<Entry>, Instant)>>,
     set_error: Mutex<Option<String>>,
+    /// Calls of `allow_app_clipboard`.
+    allowed: AtomicUsize,
     /// The app compositor's selection, served by mime.
     app: Mutex<HashMap<String, Vec<u8>>>,
     /// Mimes the app compositor's selection lists and serves nothing for.
@@ -429,6 +431,10 @@ impl CompositorClipboard for FakeCompositor {
             Some(e) => Err(e),
             None => Ok(true),
         }
+    }
+
+    fn allow_app_clipboard(&self) {
+        self.allowed.fetch_add(1, Ordering::Relaxed);
     }
 
     fn clipboard_types_app(&self, _display: &str) -> Result<Vec<String>, String> {
@@ -2395,6 +2401,50 @@ async fn a_writes_edge_is_spent_even_when_its_read_came_back_empty() {
         "a later edge with those bytes is someone's copy"
     );
     stop_monitor(&h, task).await;
+}
+
+/// A watch naming no mimes says the clipboard changed hands though nobody copied: what it reads is
+/// sent only where the clients do not have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_nobody_copied_is_sent_only_where_it_is_news() {
+    let _serial = SERIAL.lock().await;
+    record_logs();
+    let host = controller();
+    let comp = FakeCompositor::new();
+    let h = nested_handler(host.clone(), comp.clone(), true);
+    let task = tokio::spawn(h.clone().run_monitor());
+    let watch = watch_armed(&comp, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    comp.with_app(&[("text/plain", b"one")]);
+    watch.mimes(vec!["text/plain".into()]);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    watch.mimes(Vec::new());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(host.payloads(1), vec![Payload::text("one")]);
+    comp.with_app(&[("text/plain", b"two")]);
+    watch.mimes(Vec::new());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        host.payloads(1),
+        vec![Payload::text("one"), Payload::text("two")]
+    );
+    stop_monitor(&h, task).await;
+}
+
+/// The typing route writes the clipboard whatever the policy, so a session that has to be told to
+/// carry one is told only where the policy has a direction.
+#[test]
+fn a_session_carries_a_clipboard_only_under_a_policy_with_a_direction() {
+    for (clipboard, allowed) in [("true", 1), ("in", 1), ("out", 1), ("false", 0)] {
+        let comp = FakeCompositor::new();
+        let _h = Clipboard::new(
+            controller(),
+            FakeSession::wayland(true, "wayland-9"),
+            Some(comp.clone()),
+            policy(clipboard, true),
+        );
+        assert_eq!(comp.allowed.load(Ordering::Relaxed), allowed, "{clipboard}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
