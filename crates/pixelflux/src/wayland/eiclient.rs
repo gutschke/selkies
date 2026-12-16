@@ -23,7 +23,10 @@
 //! managed keymap; the compositor's own keymap (delivered over EIS) is
 //! read-only here, so a key's base keysym is resolved against it and the
 //! modifiers its level needs are synthesized, with a raw-keycode fallback for a
-//! keysym that keymap does not carry.
+//! keysym that keymap does not carry. On a directly driven Mutter that fallback is
+//! closed to characters, since another layout's key types another character, and text
+//! is typed here too, each character on the key that Mutter's active layout has for
+//! it (`Worker::type_text`).
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -36,6 +39,7 @@ use reis::PendingRequestResult;
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use reis::handshake::ei_handshake_blocking;
+use smithay::input::keyboard::xkb;
 
 use crate::wayland::keymap::{KeymapPolicy, compile_keymap};
 use crate::wayland::wlclient::wake_pipe;
@@ -80,6 +84,12 @@ enum Cmd {
         keysym: Option<u32>,
         pressed: bool,
     },
+    /// Characters, by keysym, to type on the compositor's own layout; answered with how many of
+    /// them that layout has no key for, which are left out.
+    Text {
+        keysyms: Vec<u32>,
+        dropped: std::sync::mpsc::Sender<usize>,
+    },
 }
 
 /// A handle to a live EIS session: input methods push commands and wake the worker.
@@ -92,8 +102,9 @@ pub(crate) struct EiInjector {
 impl EiInjector {
     /// Bring up an injector over an EIS socket (from the portal's `ConnectToEIS`), returning it
     /// only once the handshake has bound a keyboard or a pointer. The worker thread owns the
-    /// socket for the session's life.
-    pub(crate) fn spawn(fd: OwnedFd) -> Result<Self, String> {
+    /// socket for the session's life. With `exact`, a key whose character the compositor's layout
+    /// lacks is not pressed, where its raw keycode would type another character.
+    pub(crate) fn spawn(fd: OwnedFd, exact: bool) -> Result<Self, String> {
         let stream = std::os::unix::net::UnixStream::from(fd);
         let context = ei::Context::new(stream).map_err(|e| format!("EIS context: {e}"))?;
         let (wake_rd, wake_wr) = wake_pipe()?;
@@ -107,7 +118,7 @@ impl EiInjector {
         let (q, a, r) = (queue.clone(), alive.clone(), ready.clone());
         std::thread::Builder::new()
             .name("pf-host-eis".into())
-            .spawn(move || Worker::run(context, wake_rd, q, a, r))
+            .spawn(move || Worker::run(context, wake_rd, q, a, r, exact))
             .map_err(|e| format!("spawn EIS thread: {e}"))?;
 
         let (lock, cvar) = &*ready;
@@ -183,6 +194,12 @@ impl EiInjector {
             pressed,
         });
     }
+
+    /// Type characters, by keysym, behind the keys already queued; `dropped` hears how many had
+    /// no key.
+    pub(crate) fn text(&self, keysyms: Vec<u32>, dropped: std::sync::mpsc::Sender<usize>) {
+        self.push(Cmd::Text { keysyms, dropped });
+    }
 }
 
 /// A wake byte on the pipe; a full pipe already carries the pending signal.
@@ -210,6 +227,9 @@ struct Device {
     scroll: Option<ei::Scroll>,
     keyboard: Option<ei::Keyboard>,
     keymap: Option<KeymapPolicy>,
+    /// The same keymap whole, and the latched and locked modifiers and the group it is in.
+    layout: Option<xkb::Keymap>,
+    locks: Locks,
     /// The logical rectangles this device's absolute motion may land in; none means anywhere.
     regions: Vec<Rect>,
 }
@@ -261,7 +281,62 @@ fn abs_target<'a>(
         .map(|(i, _)| i)
 }
 
+/// What of the compositor's keyboard state outlasts a key press.
+#[derive(Clone, Copy, Default)]
+struct Locks {
+    latched: u32,
+    locked: u32,
+    group: u32,
+}
+
+/// Keys that choose a level, which typing a character may let go for its length.
+const LEVEL_KEYSYMS: [u32; 3] = [0xffe1, 0xffe2, 0xfe03];
+/// Keys that make a chord of any other: Control, Meta, Alt, Super, and Hyper.
+const CHORD_KEYSYMS: std::ops::RangeInclusive<u32> = 0xffe7..=0xffee;
+const CONTROL_KEYSYMS: std::ops::RangeInclusive<u32> = 0xffe3..=0xffe4;
+
+/// The character a keysym stands for, 0 for none.
+fn character(keysym: u32) -> u32 {
+    xkb::keysym_to_utf32(xkb::Keysym::new(keysym))
+}
+
+/// The xkb keycode and the modifier keycodes to hold with it that type `wanted` (a code point) in
+/// `keymap` as `locks` leave it, or `None` where no key does. Every candidate is tried on the
+/// keymap itself, so the active group, Caps Lock, and an unusual key type are all accounted for.
+fn place_character(keymap: &xkb::Keymap, locks: Locks, wanted: u32) -> Option<(u32, Vec<u32>)> {
+    let state = |held: &[u32]| {
+        let mut state = xkb::State::new(keymap);
+        state.update_mask(0, locks.latched, locks.locked, 0, 0, locks.group);
+        for &kc in held {
+            state.update_key(xkb::Keycode::new(kc), xkb::KeyDirection::Down);
+        }
+        state
+    };
+    let codes = || keymap.min_keycode().raw().max(EVDEV_OFFSET + 1)..=keymap.max_keycode().raw();
+    let plain = state(&[]);
+    let sym = |state: &xkb::State, kc: u32| state.key_get_one_sym(xkb::Keycode::new(kc)).raw();
+    let modifier = |keysym: u32| codes().find(|kc| sym(&plain, *kc) == keysym);
+    let shift = modifier(LEVEL_KEYSYMS[0]);
+    let altgr = modifier(LEVEL_KEYSYMS[2]);
+    let holds = [
+        Some(vec![]),
+        shift.map(|s| vec![s]),
+        altgr.map(|a| vec![a]),
+        shift.zip(altgr).map(|(s, a)| vec![s, a]),
+    ];
+    holds.into_iter().flatten().find_map(|held| {
+        let state = state(&held);
+        codes()
+            .find(|kc| character(sym(&state, *kc)) == wanted)
+            .map(|kc| (kc, held))
+    })
+}
+
 struct Worker {
+    /// Press no key that would type another character than the one meant.
+    exact: bool,
+    /// A character left out for want of a key was said.
+    said: bool,
     context: ei::Context,
     converter: EiEventConverter,
     devices: Vec<Device>,
@@ -281,6 +356,7 @@ impl Worker {
         queue: Arc<Mutex<Vec<Cmd>>>,
         alive: Arc<AtomicBool>,
         ready: Ready,
+        exact: bool,
     ) {
         let resp = match ei_handshake_blocking(
             &context,
@@ -295,6 +371,8 @@ impl Worker {
             }
         };
         let mut worker = Worker {
+            exact,
+            said: false,
             last_serial: resp.serial,
             converter: EiEventConverter::new(&context, resp),
             context,
@@ -424,10 +502,12 @@ impl Worker {
             }
             EiEvent::DeviceAdded(evt) => {
                 let device = evt.device;
-                let keymap = device
+                let text = device
                     .keymap()
-                    .and_then(keymap_policy)
-                    .filter(|_| device.interface::<ei::Keyboard>().is_some());
+                    .filter(|_| device.interface::<ei::Keyboard>().is_some())
+                    .and_then(keymap_text);
+                let keymap = text.as_deref().and_then(policy_from_text);
+                let layout = text.as_deref().and_then(compile_keymap);
                 self.devices.push(Device {
                     pointer: device.interface(),
                     pointer_abs: device.interface(),
@@ -435,6 +515,8 @@ impl Worker {
                     scroll: device.interface(),
                     keyboard: device.interface(),
                     keymap,
+                    layout,
+                    locks: Locks::default(),
                     regions: device
                         .regions()
                         .iter()
@@ -464,6 +546,14 @@ impl Worker {
             }
             EiEvent::KeyboardModifiers(evt) => {
                 self.last_serial = evt.serial;
+                let locks = Locks {
+                    latched: evt.latched,
+                    locked: evt.locked,
+                    group: evt.group,
+                };
+                if let Some(d) = self.find_mut(&evt.device) {
+                    d.locks = locks;
+                }
             }
             EiEvent::Disconnected(_) => {
                 self.devices.clear();
@@ -564,13 +654,117 @@ impl Worker {
                 keysym,
                 pressed,
             } => self.emit_key(xkb_keycode, keysym, pressed),
+            Cmd::Text { keysyms, dropped } => {
+                let _ = dropped.send(self.type_text(&keysyms));
+            }
         }
+    }
+
+    /// Type each character on the key the compositor's active layout has for it, holding what its
+    /// level needs, and leave out those it has none for; how many were left out. Shift and AltGr
+    /// held meanwhile are let go for its length. Under Control, Alt, or Super nothing is typed,
+    /// since the keys would be a shortcut.
+    fn type_text(&mut self, keysyms: &[u32]) -> usize {
+        let Some(i) = self.ready_index(|d| d.keyboard.is_some() && d.layout.is_some()) else {
+            return keysyms.len();
+        };
+        let layout = self.devices[i].layout.clone().unwrap();
+        let mut locks = self.devices[i].locks;
+        let names = |evdev: u32, any: &dyn Fn(u32) -> bool| {
+            let kc = xkb::Keycode::new(evdev + EVDEV_OFFSET);
+            layout
+                .key_get_syms_by_level(kc, locks.group, 0)
+                .iter()
+                .any(|s| any(s.raw()))
+        };
+        let chord = |s: u32| CHORD_KEYSYMS.contains(&s) || CONTROL_KEYSYMS.contains(&s);
+        if self
+            .pressed
+            .values()
+            .any(|(evdev, _)| names(*evdev, &chord))
+        {
+            return keysyms.len();
+        }
+        let level = |s: u32| LEVEL_KEYSYMS.contains(&s);
+        let (lifted, others): (Vec<_>, Vec<_>) = self
+            .pressed
+            .iter()
+            .map(|(kc, (evdev, _))| (*kc, *evdev))
+            .partition(|(_, evdev)| names(*evdev, &level));
+        // A key still down could not be pressed again for a character it carries.
+        for (xkb_keycode, _) in others {
+            self.emit_key(xkb_keycode, None, false);
+        }
+        self.start(i);
+        for (_, evdev) in &lifted {
+            self.tap(i, *evdev, false);
+        }
+        let mut dropped = 0;
+        for &keysym in keysyms {
+            let wanted = character(keysym);
+            let Some((kc, held)) = (wanted != 0)
+                .then(|| place_character(&layout, locks, wanted))
+                .flatten()
+            else {
+                dropped += 1;
+                continue;
+            };
+            let keys: Vec<u32> = held
+                .into_iter()
+                .chain([kc])
+                .map(|kc| kc - EVDEV_OFFSET)
+                .collect();
+            for evdev in &keys {
+                self.tap(i, *evdev, true);
+            }
+            for evdev in keys.iter().rev() {
+                self.tap(i, *evdev, false);
+            }
+            locks.latched = 0;
+        }
+        for (_, evdev) in &lifted {
+            self.tap(i, *evdev, true);
+        }
+        dropped
+    }
+
+    /// One key event in a frame of its own.
+    fn tap(&mut self, index: usize, evdev: u32, pressed: bool) {
+        if let Some(kbd) = &self.devices[index].keyboard {
+            kbd.key(evdev, key_state(pressed));
+        }
+        self.frame(index);
+    }
+
+    /// Whether pressing the raw key of `keysym` would type another character: it stands for one,
+    /// and the compositor's active layout has it nowhere.
+    fn types_another(&self, index: usize, keysym: u32) -> bool {
+        let device = &self.devices[index];
+        let wanted = character(keysym);
+        wanted >= 0x20
+            && device
+                .keymap
+                .as_ref()
+                .is_some_and(|policy| policy.resolve(keysym).is_none())
+            && device
+                .layout
+                .as_ref()
+                .is_some_and(|layout| place_character(layout, device.locks, wanted).is_none())
     }
 
     fn emit_key(&mut self, xkb_keycode: u32, keysym: Option<u32>, pressed: bool) {
         let Some(i) = self.ready_index(|d| d.keyboard.is_some()) else {
             return;
         };
+        if self.exact && pressed && keysym.is_some_and(|sym| self.types_another(i, sym)) {
+            if !self.said {
+                self.said = true;
+                eprintln!(
+                    "[HostCapture] a key was left out: the desktop's layout lacks its character (said once)."
+                );
+            }
+            return;
+        }
         self.start(i);
         if pressed {
             let (evdev, mods) = self.resolve_key(i, xkb_keycode, keysym);
@@ -664,9 +858,9 @@ fn policy_altgr(policy: &KeymapPolicy) -> Option<u32> {
         .map(|(kc, _)| kc.saturating_sub(EVDEV_OFFSET))
 }
 
-/// Compile the compositor's keymap into a resolver over its base layout. The mmap is read once;
-/// a keymap that does not compile leaves keys to the raw-keycode path.
-fn keymap_policy(keymap: &reis::event::Keymap) -> Option<KeymapPolicy> {
+/// The compositor's keymap as text. The mmap is read once; a keymap that does not compile leaves
+/// keys to the raw-keycode path.
+fn keymap_text(keymap: &reis::event::Keymap) -> Option<String> {
     let map = unsafe {
         memmap2::MmapOptions::new()
             .len(keymap.size as usize)
@@ -677,7 +871,7 @@ fn keymap_policy(keymap: &reis::event::Keymap) -> Option<KeymapPolicy> {
         .ok()?
         .to_str()
         .ok()?;
-    policy_from_text(text)
+    Some(text.to_string())
 }
 
 /// A base-layout resolver over keymap text, or `None` when it does not compile.
@@ -714,9 +908,11 @@ fn key_state(pressed: bool) -> ei::keyboard::KeyState {
 mod tests {
     use super::*;
     use crate::wayland::keymap::compile_rmlvo;
+    use crate::wayland::wlclient::memfd_with;
     use reis::eis;
     use reis::handshake::EisHandshaker;
     use reis::request::{EisRequest, EisRequestConverter};
+    use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -785,6 +981,134 @@ mod tests {
         );
     }
 
+    /// The keymap of `layout` (`us`, `us(altgr-intl)`, `us,ru`), ending in a NUL as sent.
+    fn layout_text(layout: &str) -> Option<String> {
+        let (name, variant) = layout
+            .strip_suffix(')')
+            .and_then(|l| l.split_once('('))
+            .unwrap_or((layout, ""));
+        compile_rmlvo("", "", name, variant, "").map(|text| text + "\0")
+    }
+
+    /// A character is placed by what the keymap types in the state it is in: on a level of its
+    /// own, under Caps Lock, in the active group, or nowhere.
+    #[test]
+    fn a_character_is_placed_where_the_active_layout_types_it() {
+        let keymap = |layout: &str| {
+            let text = layout_text(layout).expect("keymap");
+            compile_keymap(text.trim_end_matches('\0')).expect("compiles")
+        };
+        let (us, intl, both) = (keymap("us"), keymap("us(altgr-intl)"), keymap("us,ru"));
+        let none = Locks::default();
+        let caps = Locks {
+            locked: 1 << us.mod_get_index(xkb::MOD_NAME_CAPS),
+            ..none
+        };
+        let second = Locks { group: 1, ..none };
+        let e_acute = u32::from('\u{e9}');
+        let (e, shift) = (26, 50);
+        assert_eq!(place_character(&us, none, e_acute), None);
+        assert_eq!(place_character(&us, none, 'e' as u32), Some((e, vec![])));
+        assert_eq!(
+            place_character(&us, none, 'E' as u32),
+            Some((e, vec![shift]))
+        );
+        assert_eq!(
+            place_character(&us, caps, 'e' as u32),
+            Some((e, vec![shift])),
+            "Caps Lock turns the key around"
+        );
+        let (kc, held) = place_character(&intl, none, e_acute).expect("AltGr and e");
+        assert_eq!((kc, held.len()), (e, 1));
+        assert_ne!(held[0], shift);
+        assert_eq!(
+            place_character(&intl, none, u32::from('\u{c9}')).map(|(kc, held)| (kc, held.len())),
+            Some((e, 2))
+        );
+        let ef = u32::from('\u{444}');
+        assert_eq!(place_character(&both, none, ef), None);
+        assert_eq!(place_character(&both, second, ef), Some((38, vec![])));
+        assert_eq!(
+            place_character(&both, second, 'a' as u32),
+            None,
+            "the other group's keys type something else now"
+        );
+    }
+
+    /// The key events an injector sends a server whose keyboard has `layout`.
+    fn keys_sent(
+        layout: &'static str,
+        exact: bool,
+        inject: impl FnOnce(&EiInjector),
+    ) -> Vec<String> {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = eis_server(server_sock, vec![vec![]], Some(layout), seen.clone());
+        let injector =
+            EiInjector::spawn(OwnedFd::from(client_sock), exact).expect("injector binds a device");
+        inject(&injector);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(injector);
+        server.join().unwrap();
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .filter_map(|l| l.strip_prefix("key "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Text goes on the layout's keys and a character it lacks on none, with a held Shift let go
+    /// meanwhile; under a held Control it would be a shortcut, so none of it is typed.
+    #[test]
+    fn text_is_typed_on_the_layouts_keys_or_left_out() {
+        let text = |injector: &EiInjector, text: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            injector.text(
+                text.chars()
+                    .map(crate::wayland::keymap::keysym_for_char)
+                    .collect(),
+                tx,
+            );
+            rx.recv_timeout(Duration::from_secs(2)).expect("answered")
+        };
+        let got = keys_sent("us", true, |injector| {
+            injector.key(50, Some(0xffe1), true);
+            injector.key(24, Some(0x71), true);
+            assert_eq!(text(injector, "a\u{e9}\u{6f22}B"), 2);
+            injector.key(24, Some(0x71), false);
+            injector.key(50, Some(0xffe1), false);
+        });
+        assert_eq!(
+            got,
+            [
+                "42 true", "16 true", "16 false", "42 false", "30 true", "30 false", "42 true",
+                "48 true", "48 false", "42 false", "42 true", "42 false"
+            ]
+        );
+        let got = keys_sent("us", true, |injector| {
+            injector.key(37, Some(0xffe3), true);
+            assert_eq!(text(injector, "ab"), 2);
+        });
+        assert_eq!(got, ["29 true"]);
+    }
+
+    /// Where another layout's key would type another character, it is not pressed; a compositor
+    /// the raw keycode is meant for still gets it.
+    #[test]
+    fn a_key_whose_character_the_layout_lacks_is_pressed_only_where_that_is_wanted() {
+        let press = |injector: &EiInjector| {
+            injector.key(11, Some(0xe9), true);
+            injector.key(11, Some(0xe9), false);
+            injector.key(36, Some(0xff0d), true);
+            injector.key(36, Some(0xff0d), false);
+        };
+        assert_eq!(keys_sent("us", true, press), ["28 true", "28 false"]);
+        assert_eq!(
+            keys_sent("us", false, press),
+            ["3 true", "3 false", "28 true", "28 false"]
+        );
+    }
+
     /// A minimal in-process EIS server on `sock`: it completes the handshake, offers one seat,
     /// and on the client's bind adds one resumed device per entry of `regions`, with those
     /// regions, in one flush. Every request it then receives is recorded in `seen`, motion
@@ -792,6 +1116,7 @@ mod tests {
     fn eis_server(
         sock: UnixStream,
         regions: Vec<Vec<Rect>>,
+        layout: Option<&'static str>,
         seen: Arc<Mutex<Vec<String>>>,
     ) -> JoinHandle<()> {
         std::thread::spawn(move || {
@@ -843,6 +1168,17 @@ mod tests {
                                         for r in rects {
                                             device.device().region(r.0, r.1, r.2, r.3, 1.0);
                                         }
+                                        if let Some((text, kbd)) = layout
+                                            .and_then(layout_text)
+                                            .zip(device.interface::<eis::Keyboard>())
+                                        {
+                                            let fd = memfd_with(text.as_bytes()).unwrap();
+                                            kbd.keymap(
+                                                eis::keyboard::KeymapType::Xkb,
+                                                text.len() as u32,
+                                                fd.as_fd(),
+                                            );
+                                        }
                                     },
                                 );
                                 dev.resumed();
@@ -889,10 +1225,15 @@ mod tests {
     fn injector_emits_the_expected_eis_protocol() {
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let server = eis_server(server_sock, vec![vec![(12, 24, 2176, 2160)]], seen.clone());
+        let server = eis_server(
+            server_sock,
+            vec![vec![(12, 24, 2176, 2160)]],
+            None,
+            seen.clone(),
+        );
 
         let injector =
-            EiInjector::spawn(OwnedFd::from(client_sock)).expect("injector binds a device");
+            EiInjector::spawn(OwnedFd::from(client_sock), false).expect("injector binds a device");
         injector.pointer_motion_abs(400.0, 300.0, None);
         injector.pointer_motion_abs(1440.0, 672.0, Some((0.75, 0.75)));
         injector.pointer_button(0x110, true);
@@ -948,10 +1289,10 @@ mod tests {
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let regions = vec![vec![(0, 0, 2544, 1318)], vec![(0, 1318, 2556, 1302)]];
-        let server = eis_server(server_sock, regions, seen.clone());
+        let server = eis_server(server_sock, regions, None, seen.clone());
 
         let injector =
-            EiInjector::spawn(OwnedFd::from(client_sock)).expect("injector binds a device");
+            EiInjector::spawn(OwnedFd::from(client_sock), false).expect("injector binds a device");
         injector.pointer_motion_abs(100.0, 1400.0, None);
         injector.pointer_motion_abs(100.0, 100.0, None);
         injector.pointer_motion_abs(100.0, 1400.0, Some((0.5, 0.5)));

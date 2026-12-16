@@ -1381,6 +1381,14 @@ impl WaylandSeat for Compositor {
     fn type_keysyms_wayland(&self, _display: String, _keysyms: Vec<u32>) -> Result<(), Error> {
         Ok(())
     }
+    fn drives_mutter(&self) -> bool {
+        false
+    }
+
+    fn type_keysyms_mutter(&self, _keysyms: Vec<u32>) -> Result<usize, Error> {
+        Err(Error::Unavailable("no Mutter".into()))
+    }
+
     fn type_keysyms_fake_input(&self, _keysyms: Vec<u32>) -> Result<(), Error> {
         Err(Error::Unavailable("no org_kde_kwin_fake_input".into()))
     }
@@ -2359,6 +2367,44 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
         ["ä漢", "ö"],
         "a compositor without it gets the paste"
     );
+    h.disconnect().await;
+}
+
+/// Into a directly driven Mutter text is typed on its layout's keys alone, in order with the
+/// other keys, and never pasted, whatever of it that layout lacks.
+#[tokio::test]
+async fn text_for_mutter_is_never_pasted() {
+    struct NoPaste;
+    #[async_trait::async_trait]
+    impl super::ClipboardSink for NoPaste {
+        async fn handle(&self, _conn: ConnId, _msg: &str) {}
+        async fn paste_hold(&self, _keysym: u32) {}
+        async fn paste_text(&self, text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> bool {
+            panic!("{text} was pasted");
+        }
+    }
+
+    let us = keymap_text("us");
+    let seat = Arc::new(FakeSeat::new(&us));
+    *seat.mutter.lock().unwrap() = Some(Vec::new());
+    let (h, _) = wayland(seat.clone(), true);
+    h.set_clipboard(Arc::new(NoPaste));
+    h.start_tasks();
+    send(&h, &["kd,233", "ku,233"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send(&h, &["co,end,a漢😀"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    h.type_keysym_fallback(0x0100_0000 | 0x6F22, true).await;
+    assert_eq!(
+        *seat.mutter.lock().unwrap(),
+        Some(vec![
+            vec![0xE9],
+            vec![0x61, 0x0100_6F22, 0x0101_F600],
+            vec![0x0100_6F22]
+        ])
+    );
+    assert!(seat.typed.lock().unwrap().is_empty());
+    assert!(seat.injected().is_empty());
     h.disconnect().await;
 }
 
