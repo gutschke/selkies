@@ -20,6 +20,7 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 use parking_lot::{Condvar, Mutex};
 
 use super::flavors::{FLAVORS_MIME, envelope, flavors, markup_has_text};
+use super::monitor::BURST_GAP;
 use super::outbound::{CHUNK_SIZE, ClientId, ClipboardHost};
 use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PasteKeys};
 use super::x11::{Atoms, Reply, read_selection};
@@ -2285,6 +2286,244 @@ async fn a_change_nobody_copied_is_sent_only_where_it_is_news() {
         vec![Payload::text("one"), Payload::text("two")]
     );
     stop_monitor(&h, task).await;
+}
+
+// --- bursts ---------------------------------------------------------------------------------
+
+/// Long enough for a change to be read and sent on the paused clock, far too short for a person.
+const AT_ONCE: Duration = Duration::from_millis(1);
+
+/// Copies made in an app, on the rung under test: the compositor's sink, which delivers the
+/// content, or an app compositor's watch, which names the types.
+struct Copier {
+    comp: Arc<FakeCompositor>,
+    watch: Option<Arc<dyn pixelflux::sink::SelectionWatch>>,
+}
+
+impl Copier {
+    async fn start(
+        nested: bool,
+        host: &Arc<FakeHost>,
+    ) -> (Copier, Arc<Clipboard>, tokio::task::JoinHandle<()>) {
+        let comp = FakeCompositor::new();
+        let make = if nested {
+            nested_handler
+        } else {
+            wayland_handler
+        };
+        let h = make(host.clone(), comp.clone(), true);
+        let task = tokio::spawn(h.clone().run_monitor());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let watch = nested.then(|| comp.watches.lock()[0].1.clone());
+        (Copier { comp, watch }, h, task)
+    }
+
+    /// Copy `entries`, then let `pause` pass.
+    async fn copy(&self, entries: &[(&str, &[u8])], pause: Duration) {
+        match &self.watch {
+            Some(watch) => {
+                self.comp.with_app(entries);
+                watch.mimes(entries.iter().map(|(m, _)| m.to_string()).collect());
+            }
+            None => self.comp.copy(text_entries(entries)),
+        }
+        tokio::time::sleep(pause).await;
+    }
+
+    async fn text(&self, text: &str, pause: Duration) {
+        self.copy(&[("text/plain", text.as_bytes())], pause).await;
+    }
+
+    async fn secret(&self, text: &str, pause: Duration) {
+        self.copy(
+            &[("text/plain", text.as_bytes()), (HINTS[0], b"secret")],
+            pause,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_copies_goes_out_thinned_from_its_first_to_its_last() {
+    for nested in [false, true] {
+        let host = controller();
+        let (app, h, task) = Copier::start(nested, &host).await;
+        app.text("first", AT_ONCE).await;
+        assert_eq!(
+            host.payloads(1),
+            vec![Payload::text("first")],
+            "a copy goes out at once"
+        );
+        let began = tokio::time::Instant::now();
+        for i in 0..300 {
+            app.text(&format!("n{i}"), Duration::from_millis(50)).await;
+            if i == 100 {
+                host.clear();
+                h.on_message(1, "cr").await;
+                tokio::time::sleep(AT_ONCE).await;
+                assert_eq!(
+                    host.verbs(1)[0],
+                    "clipboard_reply",
+                    "a fetch is answered at once"
+                );
+                host.clear();
+            }
+        }
+        let most = began.elapsed().as_millis() / BURST_GAP.as_millis() + 2;
+        let reads = app.comp.app_reads.lock().len() as u128;
+        tokio::time::sleep(BURST_GAP).await;
+        let sent = host.payloads(1);
+        assert_eq!(
+            sent.last(),
+            Some(&Payload::text("n299")),
+            "the last copy arrives, though nothing follows it"
+        );
+        assert!(sent.len() >= 15, "the burst shows as it goes: {sent:?}");
+        assert!(sent.len() as u128 <= most, "{} of 300", sent.len());
+        assert!(
+            reads <= most + 1,
+            "what is not sent is not read: {reads} reads"
+        );
+        host.clear();
+        tokio::time::sleep(BURST_GAP).await;
+        app.text("after", AT_ONCE).await;
+        assert_eq!(
+            host.payloads(1),
+            vec![Payload::text("after")],
+            "and the next copy goes out at once again"
+        );
+        stop_monitor(&h, task).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_holds_up_no_secret_and_brings_none_back() {
+    for nested in [false, true] {
+        let host = controller();
+        let (app, h, task) = Copier::start(nested, &host).await;
+        app.text("one", AT_ONCE).await;
+        app.secret(HIDDEN_TEXT, AT_ONCE).await;
+        let sent = host.payloads(1);
+        assert!(
+            sent.len() == 2 && is_secret(&sent[1], HIDDEN_TEXT),
+            "a secret goes out at once behind a copy: {sent:?}"
+        );
+        app.copy(&[], AT_ONCE).await;
+        let sent = host.payloads(1);
+        assert!(
+            sent.len() == 3 && is_secret(&sent[2], ""),
+            "and so does its retraction: {sent:?}"
+        );
+        app.text("two", AT_ONCE).await;
+        host.clear();
+        app.text("held", AT_ONCE).await;
+        assert!(host.payloads(1).is_empty());
+        app.secret(HIDDEN_TEXT, AT_ONCE).await;
+        app.text("three", AT_ONCE).await;
+        let sent = host.payloads(1);
+        assert!(
+            sent.len() == 2
+                && is_secret(&sent[0], HIDDEN_TEXT)
+                && sent[1] == Payload::text("three"),
+            "a secret ends the hold, and the copy that replaces it is not held: {sent:?}"
+        );
+        tokio::time::sleep(BURST_GAP * 4).await;
+        assert_eq!(host.payloads(1).len(), 2, "neither comes back");
+        stop_monitor(&h, task).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clients_write_outlives_a_copy_held_before_it() {
+    for nested in [false, true] {
+        let host = controller();
+        let (app, h, task) = Copier::start(nested, &host).await;
+        app.text("one", AT_ONCE).await;
+        app.text("held", AT_ONCE).await;
+        h.on_message(1, &format!("cw,{}", BASE64.encode(b"client")))
+            .await;
+        if nested {
+            // The write's own edge; the sink does not echo.
+            app.text("client", AT_ONCE).await;
+        }
+        tokio::time::sleep(BURST_GAP * 4).await;
+        assert_eq!(
+            host.payloads(1),
+            vec![Payload::text("one")],
+            "the session no longer holds the copy from before the write"
+        );
+        app.text("two", AT_ONCE).await;
+        host.clear();
+        app.text("held", AT_ONCE).await;
+        assert!(host.payloads(1).is_empty());
+        h.on_message(1, &format!("cw,{}", BASE64.encode(b"client again")))
+            .await;
+        app.text("newer", AT_ONCE).await;
+        assert_eq!(
+            host.payloads(1),
+            vec![Payload::text("newer")],
+            "a copy made after the write is not held"
+        );
+        stop_monitor(&h, task).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_with_nothing_in_it_is_no_copy() {
+    let host = controller();
+    let (app, h, task) = Copier::start(true, &host).await;
+    app.copy(&[("text/plain", b"")], AT_ONCE).await;
+    let svg: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+    app.comp.with_app(&[("image/svg+xml", svg)]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        host.payloads(1),
+        vec![Payload::binary("image/svg+xml", svg)],
+        "an owner not settled yet is read again, and empties no client's clipboard"
+    );
+    let reads = app.comp.app_reads.lock().len();
+    tokio::time::sleep(BURST_GAP).await;
+    assert_eq!(
+        app.comp.app_reads.lock().len(),
+        reads,
+        "a read that found the copy is the last"
+    );
+    stop_monitor(&h, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_transfers_chunks_are_said_once_at_most() {
+    let _serial = SERIAL.lock().await;
+    record_logs();
+    let h = wayland_handler(controller(), FakeCompositor::new(), true);
+    for (start, said) in [
+        (
+            format!("cws,big,{}", super::verbs::MULTIPART_MAX_BYTES + 1),
+            0,
+        ),
+        ("cws,other,4".to_string(), 1),
+    ] {
+        clear_logs();
+        h.on_message(1, &start).await;
+        for _ in 0..50 {
+            h.on_message(1, &format!("cwd,big,{}", BASE64.encode(b"abc")))
+                .await;
+        }
+        h.on_message(1, "cwe,big").await;
+        assert_eq!(lines_with("Ignoring mismatched").len(), said, "{start}");
+    }
+    let off = Clipboard::new(
+        controller(),
+        FakeSession::wayland(false, "wayland-1"),
+        Some(FakeCompositor::new()),
+        policy("out", true),
+    );
+    clear_logs();
+    off.on_message(1, "cws,big,4").await;
+    off.on_message(1, "cwd,big,YWJj").await;
+    off.on_message(1, "cwe,big").await;
+    assert!(lines_with("Ignoring mismatched").is_empty());
+    assert_eq!(lines_with("Rejecting multi-part").len(), 1);
 }
 
 /// The typing route writes the clipboard whatever the policy, so a session that has to be told to
