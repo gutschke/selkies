@@ -18,7 +18,12 @@
 //! Three things follow. It asks for that copy the moment a selection is set, before anybody can
 //! paste, so that first fetch is not counted as served. Dropping a selection would bring its copy
 //! back, so a clear first offers a type Mutter keeps no copy of. And its copy coming back is not a
-//! copy anyone made, so the watch is told to look again rather than that something was copied.
+//! copy anyone made, and holds one type of the many the original had, so the watch hears of it only
+//! where the original went before it was read.
+//!
+//! Mutter's copy of a secret carries no mark of one, so it reads as an empty clipboard. A session
+//! that opens on what looks like such a copy of a text cannot know what it is of, and takes it for
+//! a secret's too.
 //!
 //! This side's own selections are not reported to the watch at all, and are read back from here:
 //! Mutter refuses to read a session its own.
@@ -131,10 +136,17 @@ struct State {
     ours: Option<Offer>,
     /// The types the desktop's own selection offers.
     held: Vec<String>,
+    /// Counts the copies the watch was told of; `taken` is the last one read to its end.
+    copies: u64,
+    taken: u64,
     /// Numbers the writes and clears; `settled` is the last one Mutter answered.
     no: u64,
     settled: u64,
     todo: Option<(u64, Todo)>,
+    /// The last change the worker took up: it is made, however late Mutter answers.
+    begun: u64,
+    /// A change was withdrawn, so what the desktop did meanwhile has yet to be taken in.
+    recheck: bool,
     failed: Option<(u64, String)>,
     read: Option<ReadRequest>,
     /// The types the last write's selection has served to pasters, in order.
@@ -276,7 +288,7 @@ impl Hub {
     fn read(&self, mime: &str) -> Result<Option<Vec<u8>>, String> {
         let _one = self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = mpsc::sync_channel(1);
-        {
+        let copy = {
             let mut s = self.lock();
             if let Some(ours) = &s.ours {
                 return Ok(ours.get(mime).map(<[u8]>::to_vec));
@@ -288,11 +300,16 @@ impl Hub {
             if let Some(link) = &s.link {
                 link.wake();
             }
-        }
+            s.copies
+        };
         let fd = rx
             .recv_timeout(IO_TIMEOUT)
             .map_err(|_| "Mutter did not answer the clipboard read")??;
-        read_fd_within(&fd, IO_TIMEOUT, READ_TOTAL, READ_CAP_MAX).map(Some)
+        let data = read_fd_within(&fd, IO_TIMEOUT, READ_TOTAL, READ_CAP_MAX)?;
+        if !data.is_empty() {
+            self.lock().taken = copy;
+        }
+        Ok(Some(data))
     }
 
     fn write(&self, entries: Vec<Entry>) -> Result<(), String> {
@@ -304,12 +321,13 @@ impl Hub {
             return Err("the session's clipboard is off".into());
         }
         s.no += 1;
+        let before = s.ours.take();
         s.ours = Some(Offer {
             no: s.no,
             entries: entries.into(),
         });
         s.served.clear();
-        self.settle(s, Todo::Offer)
+        self.settle(s, Todo::Offer, before)
     }
 
     fn clear(&self) -> Result<(), String> {
@@ -318,13 +336,20 @@ impl Hub {
             return Ok(());
         }
         s.no += 1;
-        s.ours = None;
-        self.settle(s, Todo::Clear)
+        let before = s.ours.take();
+        self.settle(s, Todo::Clear, before)
     }
 
     /// Hand the worker the change numbered last and wait for Mutter to have it. With no session,
-    /// or with one that ends meanwhile, the change stays for the next.
-    fn settle(&self, mut s: MutexGuard<'_, State>, todo: Todo) -> Result<(), String> {
+    /// or with one that ends meanwhile, the change stays for the next. One the worker did not get to
+    /// in time is withdrawn, which leaves the clipboard as it was, `before` included: its caller is
+    /// told it failed, so it must not happen later.
+    fn settle(
+        &self,
+        mut s: MutexGuard<'_, State>,
+        todo: Todo,
+        before: Option<Offer>,
+    ) -> Result<(), String> {
         if let Some(e) = &s.refused {
             return Err(e.clone());
         }
@@ -334,10 +359,18 @@ impl Hub {
         if let Some(link) = &s.link {
             link.wake();
         }
-        let (s, _) = self
+        let (mut s, _) = self
             .changed
             .wait_timeout_while(s, IO_TIMEOUT, |s| s.settled < no && s.link.is_some())
             .unwrap_or_else(|e| e.into_inner());
+        if s.settled < no && s.begun < no && s.no == no && s.link.is_some() {
+            s.todo = None;
+            s.ours = before;
+            s.recheck = true;
+            if let Some(link) = &s.link {
+                link.wake();
+            }
+        }
         match (&s.refused, &s.failed) {
             (Some(e), _) => Err(e.clone()),
             (None, Some((failed, e))) if *failed == no => Err(e.clone()),
@@ -417,12 +450,13 @@ impl Hub {
 
     fn has_work(&self, link: &Arc<Link>) -> bool {
         let s = self.lock();
-        s.carried_by(link) && (s.todo.is_some() || s.read.is_some())
+        s.carried_by(link) && (s.todo.is_some() || s.read.is_some() || s.recheck)
     }
 
     fn todo(&self, link: &Arc<Link>) -> Option<(u64, Todo, Option<Offer>)> {
-        let s = self.lock();
+        let mut s = self.lock();
         let (no, todo) = s.todo.filter(|_| s.carried_by(link))?;
+        s.begun = no;
         Some((no, todo, s.ours.clone()))
     }
 
@@ -444,7 +478,8 @@ impl Hub {
     }
 
     /// The desktop's selection is now one of its own, offering `mimes`; the watch hears of it as
-    /// a copy, or is told to look. Nothing where this side has a newer change under way.
+    /// a copy, is told to look, or is told nothing. Nothing where this side has a newer change
+    /// under way.
     fn desktop_holds(&self, link: &Arc<Link>, mimes: Vec<String>, report: Report) -> bool {
         let (watch, told) = {
             let mut s = self.lock();
@@ -452,14 +487,19 @@ impl Hub {
                 return false;
             }
             s.ours = None;
+            if report != Report::Quiet {
+                s.copies += 1;
+            }
             let told = match report {
-                Report::Copy => mimes.clone(),
-                Report::Look => Vec::new(),
+                Report::Copy => Some(mimes.clone()),
+                Report::Look => Some(Vec::new()),
+                Report::Quiet => None,
             };
             s.held = mimes;
             (s.watch.clone(), told)
         };
         if let Some(watch) = watch
+            && let Some(told) = told
             && !crate::SHUTDOWN.load(Ordering::Relaxed)
         {
             watch.mimes(told);
@@ -475,6 +515,21 @@ enum Report {
     Copy,
     /// The clipboard may hold something else, though nobody copied.
     Look,
+    /// Nothing: what the watch was told of is as good as it gets.
+    Quiet,
+}
+
+/// An owner that just went.
+struct Went {
+    mimes: Vec<String>,
+    at: Instant,
+    /// Its copy was told to the watch, and read.
+    taken: bool,
+}
+
+/// Whether a selection offering `mimes` is marked a secret.
+fn is_secret(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| m.ends_with(SECRET_HINT))
 }
 
 /// The clipboard's owner as Mutter's `SelectionOwnerChanged` signals tell it, folded one by one
@@ -484,16 +539,16 @@ struct Owner {
     /// This session owns the selection.
     own: bool,
     mimes: Vec<String>,
-    /// What an owner that just went had offered, and when it went.
-    went: Option<(Vec<String>, Instant)>,
+    went: Option<Went>,
     report: Option<Report>,
 }
 
 impl Owner {
     /// Fold in one change. After an owner goes, Mutter's own copy takes over under the one type
-    /// it was kept as; that of a secret has lost the mark that kept it out of sight, so the
-    /// clipboard reads as empty instead.
-    fn changed(&mut self, mimes: Vec<String>, own: bool, at: Instant) {
+    /// it was kept as, poorer than what the watch was told of. That of a secret has lost the mark
+    /// that kept it out of sight, so the clipboard reads as empty instead.
+    /// `taken` says that the copy last told to the watch was read.
+    fn changed(&mut self, mimes: Vec<String>, own: bool, taken: bool, at: Instant) {
         self.own = own;
         let before = std::mem::replace(&mut self.mimes, mimes);
         let went = self.went.take();
@@ -501,19 +556,39 @@ impl Owner {
             self.mimes.clear();
             self.report = None;
         } else if self.mimes.is_empty() {
-            self.went = Some((before, at));
-            self.report = Some(Report::Look);
-        } else if let Some((was, when)) = went
-            && at.duration_since(when) <= TAKEOVER
-            && kept_mime(&was).is_some_and(|kept| self.mimes == [kept])
+            let taken = taken && matches!(self.report, None | Some(Report::Quiet));
+            self.report = Some(if is_secret(&before) {
+                Report::Look
+            } else {
+                Report::Quiet
+            });
+            self.went = Some(Went {
+                mimes: before,
+                at,
+                taken,
+            });
+        } else if let Some(went) = went
+            && at.duration_since(went.at) <= TAKEOVER
+            && kept_mime(&went.mimes).is_some_and(|kept| self.mimes == [kept])
         {
-            if was.iter().any(|m| m.ends_with(SECRET_HINT)) {
+            let secret = is_secret(&went.mimes);
+            if secret {
                 self.mimes.clear();
             }
-            self.report = Some(Report::Look);
+            self.report = Some(if secret || !went.taken {
+                Report::Look
+            } else {
+                Report::Quiet
+            });
         } else {
             self.report = Some(Report::Copy);
         }
+    }
+
+    /// Whether the owner found as a session opened may be Mutter's copy of a text whose owner went
+    /// before: one type alone, and the one it keeps texts under.
+    fn may_hide_a_secret(&self) -> bool {
+        matches!(self.mimes.as_slice(), [one] if one.starts_with("text/plain") && kept_mime(&self.mimes).is_some())
     }
 }
 
@@ -594,7 +669,8 @@ struct Worker<'a, B: Bus> {
 impl<B: Bus> Worker<'_, B> {
     /// Enable the clipboard with whatever this side has waiting. A selection the last session
     /// held is offered again where the desktop has nothing newer; what the desktop holds
-    /// otherwise was there before this session, so it is no copy to report.
+    /// otherwise was there before this session, so it is no copy to report, and where it may be
+    /// what Mutter kept of a secret it is not read at all.
     fn begin(&mut self) -> Result<(), String> {
         if let Some((no, Todo::Offer, Some(offer))) = self.hub.todo(self.link) {
             let enabled = self.offer(&offer, true);
@@ -613,6 +689,10 @@ impl<B: Bus> Worker<'_, B> {
         };
         match ours {
             Some(ours) if self.holds_copy_of(&ours) => self.offer(&ours, false)?,
+            _ if self.owner.may_hide_a_secret() => {
+                self.owner.mimes.clear();
+                self.owner.report = Some(Report::Look);
+            }
             Some(_) => {}
             None if self.owner.report.is_some() => self.owner.report = Some(Report::Look),
             None => {}
@@ -645,7 +725,13 @@ impl<B: Bus> Worker<'_, B> {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::Owner { mimes, own } => self.owner.changed(mimes, own, Instant::now()),
+            Event::Owner { mimes, own } => {
+                let taken = {
+                    let s = self.hub.lock();
+                    s.taken == s.copies
+                };
+                self.owner.changed(mimes, own, taken, Instant::now());
+            }
             Event::Transfer { mime, serial } => self.paste(mime, serial),
             Event::Work => {}
             Event::Ended => self.ended = true,
@@ -672,6 +758,10 @@ impl<B: Bus> Worker<'_, B> {
             }
             return;
         }
+        if std::mem::take(&mut self.hub.lock().recheck) && !self.owner.own {
+            self.owner.report.get_or_insert(Report::Look);
+            return;
+        }
         let read = self.hub.lock().read.take();
         if let Some((mime, reply)) = read {
             let _ = reply.try_send(self.bus.read(&mime));
@@ -686,7 +776,7 @@ impl<B: Bus> Worker<'_, B> {
         self.offered = Some(offer.clone());
         if enable {
             self.bus.enable(&mimes)?;
-            self.owner.changed(Vec::new(), true, Instant::now());
+            self.owner.changed(Vec::new(), true, false, Instant::now());
             return Ok(());
         }
         self.bus.select(&mimes)
