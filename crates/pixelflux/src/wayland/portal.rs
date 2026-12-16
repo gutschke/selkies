@@ -367,7 +367,10 @@ impl PortalSession {
         restore_token: Option<&str>,
     ) -> Result<Self, String> {
         if mutter_direct() {
-            return Err("Mutter's API is driven directly here, and that records a virtual monitor alone".into());
+            return Err(
+                "Mutter's API is driven directly here, and that records a virtual monitor alone"
+                    .into(),
+            );
         }
         zbus::block_on(async {
             let mut this = Self::connect(devices, cursor_mode).await?;

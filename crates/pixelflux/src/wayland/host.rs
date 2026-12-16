@@ -1287,8 +1287,9 @@ impl HostSession {
             0
         };
         let portal = if direct_only {
-            PortalSession::probe()
-                .map_err(|why| format!("host compositor has no monitor, and Mutter's API does not answer ({why})"))?;
+            PortalSession::probe().map_err(|why| {
+                format!("host compositor has no monitor, and Mutter's API does not answer ({why})")
+            })?;
             None
         } else if !native_capture || portal_devices != 0 {
             match PortalSession::probe() {
