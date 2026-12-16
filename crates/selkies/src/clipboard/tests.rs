@@ -301,6 +301,8 @@ struct FakeCompositor {
     app: Mutex<HashMap<String, Vec<u8>>>,
     app_reads: Mutex<Vec<String>>,
     dc_error: Mutex<Option<String>>,
+    /// A mime the app compositor offers and fails to read.
+    unreadable: Mutex<Option<String>>,
     /// What `clipboard_write_app` offered, per call.
     app_writes: Mutex<Vec<(Vec<Entry>, Instant)>>,
     app_write_ok: Mutex<bool>,
@@ -414,6 +416,9 @@ impl CompositorClipboard for FakeCompositor {
             return Err(e);
         }
         self.app_reads.lock().push(mime.to_string());
+        if self.unreadable.lock().as_deref() == Some(mime) {
+            return Err("unreadable".into());
+        }
         Ok(self.app.lock().get(mime).cloned())
     }
 
@@ -1319,6 +1324,28 @@ fn the_compositors_flavors_read_a_secret_as_its_text() {
     );
 }
 
+/// GTK 4 offers a program's hint as the program spelled it, then looks for it in lower case when
+/// asked, finds none, and sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hint_offered_but_not_readable_marks_a_secret() {
+    let text = HIDDEN_TEXT.as_bytes();
+    for unreadable in [false, true] {
+        let comp =
+            FakeCompositor::new().with_app(&[("text/plain;charset=utf-8", text), (HINTS[2], b"")]);
+        if unreadable {
+            *comp.unreadable.lock() = Some(HINTS[2].to_string());
+        }
+        let h = nested_handler(controller(), comp, true);
+        let p = h.app_clipboard_read(true).await.unwrap();
+        assert!(is_secret(&p, HIDDEN_TEXT), "app compositor: {p:?}");
+    }
+    let entries = text_entries(&[("text/plain;charset=utf-8", text), (HINTS[2], b"")]);
+    let p = native_payload(&entries, true).unwrap();
+    assert!(is_secret(&p, HIDDEN_TEXT), "capture compositor: {p:?}");
+    let p = x11_table_read(&[("UTF8_STRING", text), (HINTS[2], b"")], true).unwrap();
+    assert!(is_secret(&p, HIDDEN_TEXT), "x11: {p:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn data_control_reads_a_secret_as_its_text_alone() {
     for hint in HINTS {
@@ -1338,6 +1365,10 @@ async fn data_control_reads_a_secret_as_its_text_alone() {
             "the picture beside it is never read"
         );
     }
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello"), (HINTS[2], b"no")]);
+    let h = nested_handler(controller(), comp.clone(), true);
+    let p = h.app_clipboard_read(true).await.unwrap();
+    assert!(!p.secret && p.text_lossy() == "hello");
     let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
     let h = nested_handler(controller(), comp.clone(), true);
     let p = h.app_clipboard_read(true).await.unwrap();
