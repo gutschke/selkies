@@ -92,7 +92,7 @@ rate are separate goals rather than two ends of one dial: neither is spent to bu
 capability or falls back to an older implementation to make itself simpler; where one seems to be in the way, say
 what it is rather than removing it. Note that compatibility should be ensured for GIL-enabled CPython 3.9 to 3.15 or even higher, and CUDA/NVENC 11
 to 13 or higher. Protocol clients form fallback ladders that bind the newest architecture first (ext- before
-zwlr-data-control in dcclient) and exist to keep selkies' Wayland path subprocess-free — they replace wtype/wl-copy
+zwlr-data-control in dcclient, Mutter's RemoteDesktop session in mutterclip where it is driven directly) and exist to keep selkies' Wayland path subprocess-free — they replace wtype/wl-copy
 style forks, so extend them in-process rather than shelling out. A nested KWin session forwards no delta from its host
 seat, so relative pointer motion reaches it through `org_kde_kwin_fake_input` on the app compositor socket
 (`wayland/ficlient.rs`); wlroots sessions take the seat's `zwp_relative_pointer_v1` as before. Update the translations as well (and write/update additional entries if necessary) as necessary.

@@ -18,8 +18,9 @@
 //! - Wayland: the capture compositor's own selection through pixelflux's clipboard sink
 //!   (every copy delivered with its flavors, no polling) and `set_clipboard`; under a nested
 //!   session compositor the apps' copies land on that compositor's selection instead, watched
-//!   and read through pixelflux's data-control client ([`CompositorClipboard`]), polled on a
-//!   two-second cadence while no watch can be armed. A rootful Xwayland on the capture
+//!   and read through pixelflux's data-control client, or the session of a directly driven
+//!   Mutter, which has none ([`CompositorClipboard`]), polled on a two-second cadence while no
+//!   watch can be armed. A rootful Xwayland on the capture
 //!   compositor bridges no selection of its own, so its X11 desktop's copies are watched with
 //!   the XFixes monitor on that display as well. The path is subprocess-free: nothing here
 //!   forks `wl-copy`, `wtype`, or their like.
@@ -349,6 +350,9 @@ pub trait CompositorClipboard: Send + Sync + 'static {
     ) -> Result<(), String>;
     /// Offer `entries` on the capture compositor's selection.
     fn set_clipboard(&self, entries: Vec<Entry>) -> Result<(), String>;
+    /// Let a directly driven Mutter's session carry the clipboard, which it does not until told:
+    /// called only where the policy lets the clipboard move at all.
+    fn allow_app_clipboard(&self);
     /// Mimes the app compositor's current selection offers, none for nothing copied.
     fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, String>;
     /// The app compositor selection's payload for `mime`, None when it offers no such target.
@@ -380,6 +384,10 @@ impl CompositorClipboard for pixelflux::ScreenCapture {
 
     fn set_clipboard(&self, entries: Vec<Entry>) -> Result<(), String> {
         pixelflux::ScreenCapture::set_clipboard(self, entries).map_err(|e| e.to_string())
+    }
+
+    fn allow_app_clipboard(&self) {
+        pixelflux::ScreenCapture::allow_app_clipboard(self);
     }
 
     fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, String> {
@@ -499,6 +507,11 @@ impl Clipboard {
         compositor: Option<Arc<dyn CompositorClipboard>>,
         policy: Policy,
     ) -> Arc<Clipboard> {
+        if (policy.inbound() || policy.outbound())
+            && let Some(comp) = &compositor
+        {
+            comp.allow_app_clipboard();
+        }
         Arc::new(Clipboard {
             host,
             session,

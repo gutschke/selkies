@@ -103,6 +103,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::encoders::vaapi::DmabufReader;
 use crate::wayland::cursor::CursorJob;
 use crate::wayland::eiclient::EiInjector;
+use crate::wayland::mutterclip::{self, ClipboardLink};
 use crate::wayland::portal::{self, PortalSession, PortalStream};
 use crate::wayland::pwcapture::{PwCore, PwStream, StreamConfig};
 use crate::wayland::wlclient::{
@@ -2637,6 +2638,9 @@ fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> Vec<Option<
 /// A live portal session: the D-Bus session, and the PipeWire connection its streams live on
 /// when frames come through it.
 pub(crate) struct PortalLive {
+    /// The clipboard the session carries where it is Mutter's own. Declared first, so it is let
+    /// go of before the session closes.
+    _clipboard: Option<ClipboardLink>,
     pub(crate) session: PortalSession,
     pub(crate) core: Option<Arc<PwCore>>,
     /// Numbers the session so an output thread notices a reopened one.
@@ -2938,7 +2942,8 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
             let ei = (session.devices != 0 && session.eis_capable())
                 .then(|| open_eis(&session))
                 .flatten();
-            (session, core, ei)
+            let clipboard = mutterclip::attach(&session);
+            (session, core, ei, clipboard)
         });
         let mut inner = ctl.inner.lock().unwrap();
         if !inner.wanted || inner.closed || inner.dead.is_some() {
@@ -2949,7 +2954,7 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
             continue;
         }
         match opened {
-            Ok((session, core, ei)) => {
+            Ok((session, core, ei, clipboard)) => {
                 inner.epoch += 1;
                 inner.reopens.opened();
                 if session.restore_token.is_some() {
@@ -2987,6 +2992,7 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                     );
                 }
                 inner.live = Some(Arc::new(PortalLive {
+                    _clipboard: clipboard,
                     session,
                     core,
                     epoch: inner.epoch,
