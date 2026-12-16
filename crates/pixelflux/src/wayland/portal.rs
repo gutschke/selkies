@@ -31,7 +31,8 @@
 //! GNOME Shell has no screen to show the dialog on. Only a virtual monitor is recorded, the input
 //! session and the capture are one session, and the streams are read through the user's own PipeWire
 //! socket. The virtual monitor is recorded as a platform monitor (`is-platform`), as the shell
-//! needs to treat it as its screen. Mutter takes the pointer's absolute position in the stream's pixels.
+//! needs to treat it as its screen. Its scale travels with its size, as a tag on the stream
+//! (`pwcapture::scale_tag`). Mutter takes the pointer's absolute position in the stream's pixels.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;

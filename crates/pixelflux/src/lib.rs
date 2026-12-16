@@ -3456,6 +3456,25 @@ fn start_capture_on_display(
         settings.width &= !1;
         settings.height &= !1;
     }
+    // A directly driven Mutter scales its monitor as the display is scaled, with a scale it
+    // offers for the size, which gives up a few pixels where that takes it.
+    let monitor_scale = (!settings.wayland_host_display.is_empty()
+        && crate::wayland::portal::mutter_direct())
+    .then(|| {
+        let (size, scale) = crate::wayland::mutterclient::fit_scale(
+            (settings.width, settings.height),
+            settings.scale,
+            settings.codec.is_video(),
+        );
+        if size != (settings.width, settings.height) || f64::from(scale) != settings.scale {
+            println!(
+                "[HostCapture] display {display_id}: {}x{} at scale {:.3} asked for; Mutter gets {}x{} at {scale:.3}.",
+                settings.width, settings.height, settings.scale, size.0, size.1
+            );
+        }
+        (settings.width, settings.height) = size;
+        scale
+    });
 
     // Tear down this display's previous capture first; its hardware sessions are the
     // reuse candidates below (zero-copy inline, readback via the encode config).
@@ -3830,11 +3849,11 @@ fn start_capture_on_display(
     if host_capture && let Some(host) = &state.host {
         let epoch = host.start_capture(
             display_id,
-            settings.width,
-            settings.height,
+            (settings.width, settings.height),
             video_encoder.as_ref().map(FrameEncoder::dmabuf_reader),
             settings.capture_cursor,
             settings.target_fps,
+            monitor_scale,
         );
         state.host_layout_pending.insert(
             display_id,
