@@ -91,9 +91,15 @@ enum Cmd {
         whole: bool,
         dropped: std::sync::mpsc::Sender<usize>,
     },
-    /// Answered once the compositor has taken in every request before it.
+    /// Evdev keycodes to press and release, one after the other.
+    Tap {
+        keys: Vec<u32>,
+    },
+    /// Answered once the compositor has taken in every request before it, with the keys its
+    /// layout has for `keysyms`, or with none where it lacks one of them.
     Sync {
-        done: std::sync::mpsc::Sender<()>,
+        keysyms: &'static [u32],
+        done: std::sync::mpsc::Sender<Vec<u32>>,
     },
 }
 
@@ -215,9 +221,15 @@ impl EiInjector {
         });
     }
 
-    /// Have `done` hear once the compositor has taken in everything queued before.
-    pub(crate) fn sync(&self, done: std::sync::mpsc::Sender<()>) {
-        self.push(Cmd::Sync { done });
+    /// Press and release the keys `keys`, by evdev keycode, behind everything queued.
+    pub(crate) fn tap(&self, keys: Vec<u32>) {
+        self.push(Cmd::Tap { keys });
+    }
+
+    /// Have `done` hear once the compositor has taken in everything queued before: the keys, by
+    /// evdev keycode, its layout has for `keysyms`, or none where it lacks one of them.
+    pub(crate) fn sync(&self, keysyms: &'static [u32], done: std::sync::mpsc::Sender<Vec<u32>>) {
+        self.push(Cmd::Sync { keysyms, done });
     }
 }
 
@@ -686,14 +698,45 @@ impl Worker {
                 };
                 let _ = dropped.send(left_out);
             }
-            Cmd::Sync { done } => {
+            Cmd::Tap { keys } => {
+                if let Some(i) = self.ready_index(|d| d.keyboard.is_some()) {
+                    self.start(i);
+                    for evdev in keys {
+                        self.tap(i, evdev, true);
+                        self.tap(i, evdev, false);
+                    }
+                }
+            }
+            Cmd::Sync { keysyms, done } => {
+                let keys = self.keys_of(keysyms);
                 let callback = self.converter.connection().connection().sync(1);
                 self.converter.add_callback_handler(callback, move |_| {
-                    let _ = done.send(());
+                    let _ = done.send(keys);
                 });
                 let _ = self.context.flush();
             }
         }
+    }
+
+    /// The evdev keycodes whose plain press gives `keysyms`, or none where one has no such key.
+    fn keys_of(&self, keysyms: &[u32]) -> Vec<u32> {
+        let Some(layout) = self
+            .ready_index(|d| d.keyboard.is_some() && d.layout.is_some())
+            .and_then(|i| self.devices[i].layout.as_ref())
+        else {
+            return Vec::new();
+        };
+        let plain = xkb::State::new(layout);
+        let key = |keysym: &u32| {
+            (layout.min_keycode().raw()..=layout.max_keycode().raw())
+                .find(|kc| plain.key_get_one_sym(xkb::Keycode::new(*kc)).raw() == *keysym)
+                .map(|kc| kc.saturating_sub(EVDEV_OFFSET))
+        };
+        keysyms
+            .iter()
+            .map(key)
+            .collect::<Option<_>>()
+            .unwrap_or_default()
     }
 
     /// How many of the characters the compositor's active layout has no key for.
@@ -1168,11 +1211,27 @@ mod tests {
                 injector.text(keysyms.collect(), true, tx);
                 assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(lacking));
             }
-            let (tx, rx) = std::sync::mpsc::channel();
-            injector.sync(tx);
-            assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+            for (keysyms, keys) in [
+                (&[0x1008ff36, 0x62][..], vec![221, 48]),
+                (&[0x62, 0xe9], vec![]),
+            ] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                injector.sync(keysyms, tx);
+                assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(keys));
+            }
+            injector.tap(vec![221, 48]);
         });
-        assert_eq!(got, ["46 true", "46 false"]);
+        assert_eq!(
+            got,
+            [
+                "46 true",
+                "46 false",
+                "221 true",
+                "221 false",
+                "48 true",
+                "48 false"
+            ]
+        );
     }
 
     /// A minimal in-process EIS server on `sock`: it completes the handshake, offers one seat,
