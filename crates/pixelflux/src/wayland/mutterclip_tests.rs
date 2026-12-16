@@ -31,6 +31,8 @@ struct DeskState {
     calls: Vec<String>,
     /// A program that never writes what it is asked for.
     hung: bool,
+    /// The session's worker is kept from its events and its work.
+    stalled: bool,
     /// Write ends held open by such a program.
     held_open: Vec<OwnedFd>,
 }
@@ -51,6 +53,7 @@ impl Desk {
             asked: HashMap::new(),
             calls: Vec::new(),
             hung: false,
+            stalled: false,
             held_open: Vec::new(),
         })))
     }
@@ -245,6 +248,10 @@ impl Bus for Desk {
 
     fn next(&mut self, hub: &Hub, link: &Arc<Link>, wait: bool) -> Option<Event> {
         loop {
+            if self.lock().stalled {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             if let Some(event) = self.ready() {
                 return Some(event);
             }
@@ -412,11 +419,34 @@ fn mutters_copy_taking_over_is_no_new_copy() {
     let _session = rig.session(&desk);
     desk.copy(&[(UTF8, b"theirs"), ("text/html", b"<i>theirs</i>")]);
     assert_eq!(rig.told().len(), 1);
+    assert!(rig.hub.read("text/html").unwrap().is_some());
     desk.own(Owned::Nobody);
-    assert!(rig.told().iter().all(Vec::is_empty));
+    assert!(
+        rig.told().is_empty(),
+        "Mutter's copy has the text alone, and the watch had it all"
+    );
     assert_eq!(rig.hub.read(UTF8).unwrap().unwrap(), b"theirs");
     desk.copy(&[(UTF8, b"theirs")]);
     assert_eq!(rig.told(), [[UTF8]], "a copy of the same type is one again");
+}
+
+/// A program that quits before its copy was read leaves Mutter's copy as all there is to read,
+/// whether the watch was told of the original in time or not.
+#[test]
+fn a_copy_whose_owner_quit_before_it_was_read_is_looked_at() {
+    let full: &[(&str, &[u8])] = &[(UTF8, b"theirs"), ("text/html", b"<i>theirs</i>")];
+    for told in [false, true] {
+        let (rig, desk) = (Rig::new(), Desk::new());
+        let _session = rig.session(&desk);
+        desk.copy(full);
+        if told {
+            assert_eq!(rig.told(), [[UTF8, "text/html"]]);
+        }
+        desk.own(Owned::Nobody);
+        let last = rig.told().pop();
+        assert_eq!(last, Some(Vec::new()), "told {told}");
+        assert_eq!(rig.hub.read(UTF8).unwrap().unwrap(), b"theirs");
+    }
 }
 
 /// Mutter's copy of a password has lost the mark that keeps it out of the page's sight.
@@ -430,6 +460,61 @@ fn a_secret_its_owner_took_back_stays_gone() {
     assert!(rig.told().iter().all(Vec::is_empty));
     assert!(rig.hub.types().unwrap().is_empty());
     assert_eq!(rig.hub.read(UTF8).unwrap(), None);
+}
+
+/// The next session finds Mutter's copy of that password with nothing to say what it is, whether
+/// this side still holds an older selection or not.
+#[test]
+fn a_secret_its_owner_took_back_stays_gone_for_the_next_session() {
+    for older in [false, true] {
+        let (rig, desk) = (Rig::new(), Desk::new());
+        let first = rig.session(&desk);
+        if older {
+            rig.hub.write(owned(COPY)).unwrap();
+            desk.end();
+            rig.settle();
+        } else {
+            desk.copy(&[(UTF8, b"hunter2"), (HINT, b"secret")]);
+            desk.own(Owned::Nobody);
+            desk.end();
+        }
+        drop(first);
+        rig.told();
+
+        let next = Desk::new();
+        next.copy(&[(UTF8, b"hunter2"), (HINT, b"secret")]);
+        next.own(Owned::Nobody);
+        let _second = rig.session(&next);
+        assert!(rig.told().iter().all(Vec::is_empty), "older {older}");
+        assert!(rig.hub.types().unwrap().is_empty(), "older {older}");
+        assert_eq!(rig.hub.read(UTF8).unwrap(), None, "older {older}");
+        next.copy(&[(UTF8, b"theirs")]);
+        assert_eq!(rig.told(), [[UTF8]], "what is copied next is told");
+    }
+}
+
+/// A write the worker did not get to in time failed for its caller, so it never happens, and the
+/// clipboard stays what it was, or what the desktop made it meanwhile.
+#[test]
+fn a_write_that_timed_out_is_withdrawn() {
+    for meanwhile in [false, true] {
+        let (rig, desk) = (Rig::new(), Desk::new());
+        let _session = rig.session(&desk);
+        desk.copy(&[(UTF8, b"theirs")]);
+        rig.told();
+        desk.lock().stalled = true;
+        assert!(rig.hub.write(owned(COPY)).is_err());
+        if meanwhile {
+            desk.copy(&[(UTF8, b"newer")]);
+        }
+        desk.lock().stalled = false;
+        rig.settle();
+        let want: &[u8] = if meanwhile { b"newer" } else { b"theirs" };
+        assert_eq!(desk.pasted(UTF8), want);
+        assert_eq!(rig.hub.read(UTF8).unwrap().unwrap(), want);
+        rig.hub.write(owned(COPY)).unwrap();
+        assert_eq!(desk.pasted(UTF8), b"ours", "the next write is made");
+    }
 }
 
 #[test]
@@ -461,10 +546,9 @@ fn a_copy_made_between_two_sessions_is_kept_and_reported() {
     drop(first);
 
     let next = Desk::new();
-    // The one type Mutter's copy would be under, with another content.
-    next.copy(&[(UTF8, b"theirs")]);
+    next.copy(&[(UTF8, b"theirs"), ("text/plain", b"theirs")]);
     let _second = rig.session(&next);
-    assert_eq!(rig.told(), [[UTF8]]);
+    assert_eq!(rig.told(), [[UTF8, "text/plain"]]);
     assert_eq!(next.pasted(UTF8), b"theirs");
     assert_eq!(rig.hub.read(UTF8).unwrap().unwrap(), b"theirs");
 }
@@ -473,7 +557,7 @@ fn a_copy_made_between_two_sessions_is_kept_and_reported() {
 #[test]
 fn a_selection_older_than_the_session_is_not_reported_as_a_copy() {
     let (rig, desk) = (Rig::new(), Desk::new());
-    desk.copy(&[(UTF8, b"theirs")]);
+    desk.copy(&[(UTF8, b"theirs"), ("text/plain", b"theirs")]);
     let _session = rig.session(&desk);
     assert_eq!(rig.told(), [Vec::<String>::new()]);
     assert_eq!(rig.hub.read(UTF8).unwrap().unwrap(), b"theirs");
