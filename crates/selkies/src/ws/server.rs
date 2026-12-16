@@ -76,7 +76,7 @@ use crate::ws::relay::{
     VideoRelay,
 };
 use crate::ws::state::{
-    CaptureInstance, DisplayState, Registry, ServerState, json_f64, json_i64, sanitize,
+    CaptureInstance, DisplayState, Fitted, Registry, ServerState, json_f64, json_i64, sanitize,
     with_live_stream_settings,
 };
 use crate::ws::uplink::Gauge;
@@ -1662,7 +1662,14 @@ impl WsService {
             if d.force_aligned_resolution {
                 (w, h) = align_dims_16(w, h);
             }
-            if d.width == w && d.height == h {
+            if (d.width, d.height) == (w, h)
+                || d.fitted
+                    == Some(Fitted {
+                        asked: (w, h),
+                        became: (d.width, d.height),
+                        scale: d.scale,
+                    })
+            {
                 debug!(target: "display", "Redundant resize request for {display_id} to {w}x{h}. No action.");
                 return;
             }
@@ -1788,6 +1795,13 @@ impl WsService {
             let mut st = self.st.lock();
             if let Some(d) = st.displays.get_mut(display_id) {
                 if d.laid_out.is_none_or(|laid| laid == (d.width, d.height)) {
+                    if (d.width, d.height) != (w, h) {
+                        d.fitted = Some(Fitted {
+                            asked: (d.width, d.height),
+                            became: (w, h),
+                            scale: if scale > 0.0 { scale } else { d.scale },
+                        });
+                    }
                     d.width = w;
                     d.height = h;
                     d.laid_out = Some((w, h));

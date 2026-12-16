@@ -3493,6 +3493,23 @@ async fn a_lone_wayland_resize_in_its_process() {
          once, to the realized geometry, at the DPI the display holds, for the display being resized"
     );
 
+    rig.service.handle_resize("1920x936", PRIMARY_DISPLAY).await;
+    assert!(
+        sized(&rig).is_empty(),
+        "the same request again is the one the compositor already fitted"
+    );
+    let scale = |scale: f64| {
+        let mut st = rig.service.st.lock();
+        st.displays
+            .get_mut(PRIMARY_DISPLAY)
+            .expect("the primary")
+            .scale = scale;
+    };
+    scale(2.0);
+    rig.service.handle_resize("1920x936", PRIMARY_DISPLAY).await;
+    assert!(!sized(&rig).is_empty(), "at another scale it may fit");
+    scale(1.0);
+
     // At DPR 2 the media resizes, at DPR 1 it comes back, and the session screen arrives at both.
     *capture.geometry.lock() = Ok(None);
     rig.service
