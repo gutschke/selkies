@@ -664,6 +664,9 @@ pub(crate) mod testing {
         pub fake_input: Mutex<Option<Vec<Vec<u32>>>>,
         /// The keycodes the seat held down as each of those batches was typed.
         pub fake_input_held: Mutex<Vec<Vec<u32>>>,
+        /// The keysyms a directly driven Mutter was handed, per batch; `None` for another
+        /// compositor. It has keys for ASCII alone.
+        pub mutter: Mutex<Option<Vec<Vec<u32>>>>,
         pub location: Mutex<Option<(f64, f64, f64, u64)>>,
     }
 
@@ -805,6 +808,18 @@ pub(crate) mod testing {
                 }
                 None => Err(Error::Unavailable("no org_kde_kwin_fake_input".into())),
             }
+        }
+
+        fn drives_mutter(&self) -> bool {
+            self.mutter.lock().unwrap().is_some()
+        }
+
+        fn type_keysyms_mutter(&self, keysyms: Vec<u32>) -> Result<usize, Error> {
+            let lacking = keysyms.iter().filter(|k| **k > 0x7E).count();
+            if let Some(typed) = self.mutter.lock().unwrap().as_mut() {
+                typed.push(keysyms);
+            }
+            Ok(lacking)
         }
 
         fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error> {
