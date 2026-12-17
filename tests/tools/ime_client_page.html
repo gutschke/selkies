@@ -36,6 +36,7 @@ window.__dispatch = (kind, data) => {
   }
   el.dispatchEvent(ev);
 };
+window.__caret = (action) => window.__input.onCaret(action);
 window.__replay = (groups) => {
   for (const g of groups) {
     window.__dispatch('compositionstart', '');

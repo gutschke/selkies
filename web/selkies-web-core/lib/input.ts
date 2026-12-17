@@ -266,6 +266,9 @@ interface TwoFingerGesture {
 }
 
 /** A key or pointer event read for the modifiers it reports held; a pointer event carries no key fields. */
+/** A remote text caret, in server pixels of this page's display (`Input.onCaret`). */
+interface ServerCaret { x: number; y: number; w: number; h: number; }
+
 type ModifierEvent = KeyboardEvent | (MouseEvent & { isComposing?: undefined; keyCode?: undefined; key?: undefined });
 
 /** A mouse or pointer event as the button and motion handler reads it; a mouse event predicts nothing. */
@@ -1913,7 +1916,11 @@ export class Input {
     _latestMouseY!: number;
     displayId!: string;
     _echo!: { display: string; x: number; y: number; scale: number; seq: number; maxX: number; maxY: number; } | null;
-    _serverCaret!: { x: number; y: number; w: number; h: number; } | null;
+    _serverCaret!: ServerCaret | null;
+    /** The last click on the stream no key has followed, with the caret lines known before it (`_staleCaret`). */
+    _caretClick!: { x: number; y: number; lines: string[]; held: ServerCaret | null; } | null;
+    /** The lines the latest carets stood on, the newest last. */
+    _caretLines!: string[];
     _echoDeltas!: EchoDelta[];
     _echoComposited!: boolean;
     fingerScroll!: boolean;
@@ -2086,6 +2093,8 @@ export class Input {
         this._echoDeltas = [];
         /** The remote text caret on this page's display, in server pixels (`onCaret`). */
         this._serverCaret = null;
+        this._caretClick = null;
+        this._caretLines = [];
         /** Whether this page has the server composite the cursor, where no echo came. */
         this._echoComposited = false;
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
@@ -2566,6 +2575,7 @@ export class Input {
             finalKeysymToSend = NumpadTranslations_NumLockOff[keysym];
         }
         if (down) {
+            this._trustCaret(keysym);
             this._keyDownList[code] = finalKeysymToSend;
         } else {
             if (!(code in this._keyDownList)) {
@@ -2612,6 +2622,7 @@ export class Input {
      */
     _sendMomentaryKey(keysym: number | null): void {
         if (keysym === null) return;
+        this._trustCaret(keysym);
         this._noteChordKey(keysym);
         this.send("kd," + keysym);
         this.send("ku," + keysym);
@@ -2720,9 +2731,49 @@ export class Input {
     onCaret(action: string): void {
         const fields = action.split(',');
         const [x, y, w, h] = fields.slice(2, 6).map(Number);
-        this._serverCaret = (fields.length >= 6 && fields[1] === this.displayId &&
-                             [x, y, w, h].every(Number.isFinite)) ? { x, y, w, h } : null;
-        this._placeServerCaret();
+        const caret = (fields.length >= 6 && fields[1] === this.displayId &&
+                       [x, y, w, h].every(Number.isFinite)) ? { x, y, w, h } : null;
+        const click = this._caretClick;
+        if (caret && click && this._staleCaret(caret)) {
+            click.held = caret;
+            return;
+        }
+        this._serverCaret = caret;
+        if (caret) {
+            if (click) click.held = null;
+            const line = `${y},${h}`;
+            this._caretLines = [...this._caretLines.filter((known) => known !== line), line].slice(-8);
+            this._placeServerCaret();
+        } else if (click) {
+            // The click took the focus elsewhere: until a caret is told from there, it is where the click was.
+            this._anchorComposition(click.x, click.y);
+        }
+    }
+
+    /**
+     * Whether a caret told after a click is that of the field left by it: it
+     * stands on a line known from before, and the click was on another. Firefox
+     * tells the old field's caret when the new one takes the focus, and the new
+     * one's with the first key.
+     * @param caret
+     */
+    _staleCaret(caret: ServerCaret): boolean {
+        const click = this._caretClick;
+        const box = this._streamBox();
+        if (!click || !box || !click.lines.includes(`${caret.y},${caret.h}`)) return false;
+        const at = (click.y - box.top) * box.scaleY;
+        return at < caret.y - caret.h / 2 || at > caret.y + caret.h * 1.5;
+    }
+
+    /** A key typed after a click ends the doubt over the carets told since (`_staleCaret`). */
+    _trustCaret(keysym: number): void {
+        const click = this._caretClick;
+        if (!click || (keysym >= KeyTable.XK_Shift_L && keysym <= KeyTable.XK_Hyper_R)) return;
+        this._caretClick = null;
+        if (click.held) {
+            this._serverCaret = click.held;
+            this._placeServerCaret();
+        }
     }
 
     /**
@@ -3956,9 +4007,9 @@ export class Input {
         if (down && event.target === this.element && document.activeElement !== this.element) {
             this._focusCompositionHost();
         }
-        if (down && event.button === 0 && event.target === this.element && !this._isStreamLocked() &&
-            !this._serverCaret) {
-            this._anchorComposition(event.clientX, event.clientY);
+        if (down && event.button === 0 && event.target === this.element && !this._isStreamLocked()) {
+            this._caretClick = { x: event.clientX, y: event.clientY, lines: this._caretLines, held: null };
+            if (!this._serverCaret) this._anchorComposition(event.clientX, event.clientY);
         }
         var mtype: 'm' | 'm2' = "m";
         let relX = 0;

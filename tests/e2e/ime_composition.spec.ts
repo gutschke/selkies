@@ -316,6 +316,32 @@ async function runAnchor(res: Checks, url: string): Promise<void> {
             await js(page, "document.getElementById('overlayInput').value = ''");
             await cdp.detach();
         }
+        // The carets a session tells around a click, on a stream shown 1:1. Firefox tells the field left once more.
+        await js(page, "window.__input._streamBox = () => ({ left: 0, top: 0, width: 1280, height: 720, scaleX: 1, scaleY: 1 })");
+        const boxAfter = async (carets: readonly string[], click: readonly [number, number], key: boolean, then: readonly string[]): Promise<unknown> => {
+            for (const caret of carets) await call(page, '__caret', caret);
+            await page.mouse.click(click[0], click[1]);
+            if (key) await js(page, "window.__input._sendMomentaryKey(0x61)");
+            for (const caret of then) await call(page, '__caret', caret);
+            await js(page, "window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', 'fir')");
+            const at = await js(page, `(() => {
+                const q = window.__input._compositionBox.getBoundingClientRect();
+                return [Math.round(q.left), Math.round(q.top + q.height / 2)];
+            })()`);
+            await js(page, "window.__dispatch('compositionend', '')");
+            await sleep(50);
+            return at;
+        };
+        const near = (v: unknown, x: number, y: number): boolean =>
+            Array.isArray(v) && Math.abs(Number(v[0]) - x) <= 12 && Math.abs(Number(v[1]) - y) <= 2;
+        const old = 'caret,primary,558,500,0,20';
+        for (const [label, at, x, y] of [
+            ['the old field told again after a click elsewhere is passed over for the click', await boxAfter([old], [600, 333], false, ['caret,none', old]), 600, 333],
+            ['a caret on a line not known before is taken, wherever the click was', await boxAfter([old], [600, 333], false, ['caret,none', 'caret,primary,200,100,1,20']), 200, 110],
+            ['a click back into the line known before takes its caret', await boxAfter([old], [700, 512], false, ['caret,none', old]), 558, 510],
+            ['a click that takes no focus leaves the caret', await boxAfter([old], [600, 333], false, []), 558, 510],
+            ['after a key the caret told is taken', await boxAfter([old], [600, 333], true, ['caret,none', old]), 558, 510],
+        ] as const) res.check(label, near(at, x, y), `box=${r(at)} expect about ${x},${y}`);
     } finally {
         await browser.close();
     }
