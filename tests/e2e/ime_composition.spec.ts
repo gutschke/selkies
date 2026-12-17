@@ -84,6 +84,7 @@ const IBUS_PROBE_IDX = 1;
 const CDP_EXPECT = '한글';
 
 const WIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const CROS_UA = 'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const MAC_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const SOFT_CHORD_EXPECT = ['kd,65507', 'kd,99', 'ku,99', 'ku,65507'];
@@ -347,6 +348,50 @@ async function runAnchor(res: Checks, url: string): Promise<void> {
     }
 }
 
+/**
+ * The field an IME composes in: held through clicks, taken back by a key typed
+ * with nothing focused, and on ChromeOS a new one to the input method after a
+ * click and when the window gets the focus. Never renewed while composing.
+ */
+async function runFieldFocus(res: Checks, url: string, chromeOS: boolean): Promise<void> {
+    const browser = await chromium.launch({ headless: true });
+    const name = chromeOS ? 'chromeos' : 'linux';
+    try {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, ...(chromeOS ? { userAgent: CROS_UA } : {}) });
+        const page = await context.newPage();
+        await ready(page, url);
+        await page.addStyleTag({ content: 'body { margin: 0 } #overlayInput { position: absolute; top: 0; left: 0; width: 1280px; height: 720px; opacity: 0 }' });
+        await js(page, 'window.__input.attach_context()');
+        await js(page, `(() => {
+            window.__focused = 0;
+            document.getElementById('overlayInput').addEventListener('focus', () => window.__focused++);
+        })()`);
+        const at = (): Promise<unknown> => js(page, 'document.activeElement.id');
+        const renewed = async (act: () => Promise<unknown>): Promise<unknown> => {
+            await js(page, 'window.__focused = 0');
+            await act();
+            await sleep(30);
+            return js(page, 'window.__focused');
+        };
+        const times = chromeOS ? 1 : 0;
+        let n = await renewed(() => page.mouse.click(600, 300));
+        res.check(`${name}: a click ${chromeOS ? 'renews the field once' : 'leaves the focused field alone'}`, n === times && await at() === 'overlayInput', `focus events=${r(n)}`);
+        n = await renewed(() => js(page, "window.dispatchEvent(new Event('focus'))"));
+        res.check(`${name}: the window's focus ${chromeOS ? 'renews it' : 'leaves it alone'}`, n === times, `focus events=${r(n)}`);
+        await js(page, "window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', 'fir')");
+        n = await renewed(() => page.mouse.click(600, 300));
+        res.check(`${name}: not while text is being composed`, n === 0, `focus events=${r(n)}`);
+        await js(page, "window.__dispatch('compositionend', '')");
+        await sleep(50);
+        await js(page, 'document.activeElement.blur(); window.__sent.length = 0');
+        await page.keyboard.press('a');
+        const sent = await js(page, "window.__sent.filter((m) => m.startsWith('kd,')).join(' ')");
+        res.check(`${name}: a key with nothing focused is sent and takes the field back`, await at() === 'overlayInput' && sent === 'kd,97', `active=${r(await at())} sent=${r(sent)}`);
+    } finally {
+        await browser.close();
+    }
+}
+
 test('ime_composition', async () => {
     const res = new Checks('ime-client');
     const served = await serveTypeScript(REPO);
@@ -354,6 +399,8 @@ test('ime_composition', async () => {
         const { url } = served;
         await runSoftChord(res, url);
         await runAnchor(res, url);
+        await runFieldFocus(res, url, true);
+        await runFieldFocus(res, url, false);
         await runAssist(res, url, 'webkit');
         await runAssist(res, url, 'chromium');
         await runBranch(res, url, 'linux-ibus', null, null, [IBUS]);

@@ -1599,6 +1599,8 @@ const browser = {
     isIOS: function(): boolean { return /iPod|iPhone|iPad/.test(navigator.platform); },
     isWindows: function(): boolean { return /Win/.test(navigator.platform); },
     isLinux: function(): boolean { return /Linux/.test(navigator.platform); },
+    /** ChromeOS, whose platform reads Linux: only the user agent names it. */
+    isChromeOS: function(): boolean { return /\bCrOS\b/.test(navigator.userAgent); },
     /** macOS proper, a narrower question than `isMac` (util.ts). */
     isMacDesktop,
     /**
@@ -2789,6 +2791,20 @@ export class Input {
                                 Math.max(caret.h / box.scaleY, COMPOSITION_LINE_PX / 3));
     }
 
+    /**
+     * Gives the IME the overlay again, on a click on the stream and when the
+     * window gets the focus. On ChromeOS, keys have been seen to pass the
+     * input method by while the field had the focus, through clicks on it and
+     * a visit to the address bar; so there it is left and taken again, which
+     * makes it a new field to the input method.
+     */
+    _renewCompositionHost(): void {
+        const el = this.element;
+        if (this.isComposing) return;
+        if (browser.isChromeOS() && el && document.activeElement === el) el.blur();
+        if (document.activeElement !== el) this._focusCompositionHost();
+    }
+
     /** Focuses the overlay element so the IME composes there, unless a real form field (dashboard inputs) holds focus. */
     _focusCompositionHost(): void {
         const el = this.element;
@@ -3098,6 +3114,8 @@ export class Input {
         if (this._targetHasClass(event.target, WHITELIST_CLASS)) return;
         if (!this._guac_markEvent(event)) return;
         this._chordKeySent = false;
+        // Keys are taken from the window, so they reach the stream with no field focused too, where no IME sees them.
+        if (event.isTrusted && document.activeElement === document.body) this._focusCompositionHost();
         this._releaseDesyncedModifiers(event);
         const keycode = KeyboardUtil.getKeyCode(event);
         // An autorepeat shows a doubted key held, even one the heal above just doubted.
@@ -4004,9 +4022,7 @@ export class Input {
                 this._sendKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
             }
         }
-        if (down && event.target === this.element && document.activeElement !== this.element) {
-            this._focusCompositionHost();
-        }
+        if (down && event.target === this.element) this._renewCompositionHost();
         if (down && event.button === 0 && event.target === this.element && !this._isStreamLocked()) {
             this._caretClick = { x: event.clientX, y: event.clientY, lines: this._caretLines, held: null };
             if (!this._serverCaret) this._anchorComposition(event.clientX, event.clientY);
@@ -6936,6 +6952,7 @@ export class Input {
         this.listeners_context.push(addListener(window, 'keydown', this._handleKeyDown, this, true));
         this.listeners_context.push(addListener(window, 'keyup', this._handleKeyUp, this, true));
         this.listeners_context.push(addListener(window, 'blur', this.releaseInput, this));
+        this.listeners_context.push(addListener(window, 'focus', this._renewCompositionHost, this));
         this.listeners_context.push(addListener(document, 'visibilitychange', this._onVisibilityChange, this));
         this.listeners_context.push(addListener(window, 'pagehide', this.releaseInput, this));
         // A frozen background tab stops the heartbeat, so keys are released first.
