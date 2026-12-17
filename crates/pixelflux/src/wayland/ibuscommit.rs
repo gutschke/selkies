@@ -30,6 +30,9 @@
 //! So it does amid a dead-key or compose sequence, where IBus's own engine drops the mark, and
 //! goes on with the sequence behind the text.
 //!
+//! Nothing tells when the program has handled a key, and a GTK one can still put text before it, so
+//! text right behind a key is held back for [`DRAW`]. A window that is busy for longer swaps them.
+//!
 //! A shortcut makes the daemon pass every key no engine took to the picker, and wait for its
 //! answer, until the picker ends that, so [`Ear`] does both whenever it is told, for the user's
 //! own shortcuts too, which have no effect while the name is ours. IBus's picker does not end one
@@ -86,6 +89,11 @@ const ANSWER: Duration = Duration::from_millis(500);
 const FOLLOW: Duration = Duration::from_secs(1);
 /// What an engine that does not tell may take for the last key before the text.
 const SETTLE: Duration = Duration::from_millis(10);
+/// How long after a key a text is sent, for a window to draw what the key before typed. GTK, 3 and
+/// 4, queues a key it reads but inserts a text at once (GTK issue 8431), so a text read together
+/// with the keys before it comes out ahead of them, and GTK 4 reads nothing while it draws. No
+/// program tells when it is through, so this is a guess: a window busy for longer still swaps them.
+const DRAW: Duration = Duration::from_millis(30);
 /// How long a desktop that did not answer is listened to before it is asked again.
 const REST: Duration = Duration::from_secs(3);
 /// How long the name is kept after a text, for the next.
@@ -105,14 +113,25 @@ const QUEUE: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 struct Request {
     text: String,
     marks: Vec<u32>,
+    pause: Duration,
     until: Instant,
     reply: mpsc::SyncSender<Result<(), String>>,
 }
 
-/// Commit `text` to whatever has the focus, behind the keys the host took in before; `marks` are
-/// the keys (evdev) its layout has for [`MARKS`], if it has them. On `Err` nothing of it was sent,
-/// nor will be. Blocking, about until `until`.
-pub(crate) fn commit(text: &str, marks: Vec<u32>, until: Instant) -> Result<(), String> {
+/// What is left of [`DRAW`] for a text that comes `quiet` after the last key.
+pub(crate) fn pause(quiet: Option<Duration>) -> Duration {
+    quiet.map_or(Duration::ZERO, |quiet| DRAW.saturating_sub(quiet))
+}
+
+/// Commit `text` to whatever has the focus, behind the keys the host took in before and `pause`;
+/// `marks` are the keys (evdev) its layout has for [`MARKS`], if it has them. On `Err` nothing of
+/// it was sent, nor will be. Blocking, about until `until`, to which the pause is added.
+pub(crate) fn commit(
+    text: &str,
+    marks: Vec<u32>,
+    pause: Duration,
+    until: Instant,
+) -> Result<(), String> {
     static WORKER: LazyLock<Mutex<mpsc::Sender<Request>>> = LazyLock::new(|| {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -128,6 +147,7 @@ pub(crate) fn commit(text: &str, marks: Vec<u32>, until: Instant) -> Result<(), 
         .send(Request {
             text: text.to_string(),
             marks,
+            pause,
             until,
             reply,
         })
@@ -359,6 +379,7 @@ impl Desktop {
         }
         let desk = Desk {
             marks: &request.marks,
+            pause: request.pause,
             tap: &|keys| {
                 if let Some(host) = crate::running_compositor() {
                     host.tap_host_keys(keys);
@@ -389,6 +410,8 @@ fn ask_shell(session: &Connection, until: Instant) -> Result<(), Failure> {
 struct Desk<'a> {
     /// The keys (evdev) of [`MARKS`], or none.
     marks: &'a [u32],
+    /// How long the text is held back once the Shell has passed the keys on.
+    pause: Duration,
     /// Presses and releases keys behind those typed before.
     tap: &'a dyn Fn(Vec<u32>),
     /// Has the Shell's main loop answer a question.
@@ -796,6 +819,13 @@ impl IBus {
         } else {
             // One of the keys may be about to bring the focus. A mark would go to the program.
             desk.settle(self, until)?;
+        }
+        if !desk.pause.is_zero() {
+            // For the pause to begin with the key at the window. The text goes without an answer
+            // too, while there is time for it.
+            let _ = desk.answer(until - ANSWER);
+            std::thread::sleep(desk.pause);
+            until += desk.pause;
         }
         self.round_trip(until)?;
         for (i, piece) in pieces(text).enumerate() {

@@ -981,10 +981,11 @@ pub enum ThreadCommand {
     },
     /// Ack once the host compositor has taken in the input injected before this, for text that
     /// next reaches its clients by another path, with the keys (evdev) its layout has for
-    /// `keysyms`, or none where it lacks one; hangs up where no libei carries the input.
+    /// `keysyms`, or none where it lacks one, and the time since the last one typed; hangs up where
+    /// no libei carries the input.
     SyncHostInput {
         keysyms: &'static [u32],
-        done: std::sync::mpsc::Sender<Vec<u32>>,
+        done: std::sync::mpsc::Sender<crate::wayland::eiclient::Synced>,
     },
     /// Press and release these keys (evdev) in the host compositor, behind all input before.
     TapHostKeys {
@@ -9891,13 +9892,13 @@ impl Compositor {
     }
 
     /// Wait until the host compositor has taken in the input injected before this: the keys
-    /// (evdev) its layout has for `keysyms`, none where it lacks one of them, or `None` where it
-    /// did not answer by `until`.
+    /// (evdev) its layout has for `keysyms`, none where it lacks one of them, with the time since
+    /// the last one typed, or `None` where it did not answer by `until`.
     pub(crate) fn sync_host_input(
         &self,
         keysyms: &'static [u32],
         until: Instant,
-    ) -> Option<Vec<u32>> {
+    ) -> Option<crate::wayland::eiclient::Synced> {
         let (done, wait) = std::sync::mpsc::channel();
         self.send(ThreadCommand::SyncHostInput { keysyms, done })
             .ok()?;
@@ -11088,11 +11089,11 @@ impl ScreenCapture {
         let mut left_out = 0;
         for (text, keysyms) in crate::wayland::ibuscommit::runs(keysyms) {
             let committed = text.is_some_and(|text| {
-                use crate::wayland::ibuscommit::{LIMIT, MARKS, commit};
+                use crate::wayland::ibuscommit::{LIMIT, MARKS, commit, pause};
                 let until = Instant::now() + LIMIT;
                 host.sync_host_input(&MARKS, until)
                     .ok_or_else(|| "the desktop does not take its input in".to_string())
-                    .and_then(|marks| commit(&text, marks, until))
+                    .and_then(|synced| commit(&text, synced.keys, pause(synced.quiet), until))
                     .inspect_err(|e| eprintln!("[HostCapture] Text not committed: {e}."))
                     .is_ok()
             });

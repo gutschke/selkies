@@ -2025,8 +2025,13 @@ impl HostSession {
     }
 
     /// Have `done` hear once the host took in all libei input before, with the keys (evdev) its
-    /// layout has for `keysyms`, or let it go where there is no libei.
-    pub fn sync_input(&self, keysyms: &'static [u32], done: std::sync::mpsc::Sender<Vec<u32>>) {
+    /// layout has for `keysyms` and the time since the last one typed, or let it go where there is
+    /// no libei.
+    pub fn sync_input(
+        &self,
+        keysyms: &'static [u32],
+        done: std::sync::mpsc::Sender<crate::wayland::eiclient::Synced>,
+    ) {
         if let Some(live) = self.portal_ei() {
             live.ei.as_ref().unwrap().sync(keysyms, done);
         }
