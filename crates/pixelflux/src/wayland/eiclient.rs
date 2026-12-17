@@ -33,7 +33,7 @@ use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reis::PendingRequestResult;
 use reis::ei;
@@ -99,8 +99,17 @@ enum Cmd {
     /// layout has for `keysyms`, or with none where it lacks one of them.
     Sync {
         keysyms: &'static [u32],
-        done: std::sync::mpsc::Sender<Vec<u32>>,
+        done: std::sync::mpsc::Sender<Synced>,
     },
+}
+
+/// The answer to [`EiInjector::sync`].
+#[derive(Debug)]
+pub struct Synced {
+    /// The keys, by evdev keycode.
+    pub keys: Vec<u32>,
+    /// How long the last key pressed, other than by [`EiInjector::tap`], had been sent by then.
+    pub quiet: Option<Duration>,
 }
 
 /// A handle to a live EIS session: input methods push commands and wake the worker.
@@ -227,8 +236,9 @@ impl EiInjector {
     }
 
     /// Have `done` hear once the compositor has taken in everything queued before: the keys, by
-    /// evdev keycode, its layout has for `keysyms`, or none where it lacks one of them.
-    pub(crate) fn sync(&self, keysyms: &'static [u32], done: std::sync::mpsc::Sender<Vec<u32>>) {
+    /// evdev keycode, its layout has for `keysyms`, or none where it lacks one of them, and how
+    /// long before the last key was pressed.
+    pub(crate) fn sync(&self, keysyms: &'static [u32], done: std::sync::mpsc::Sender<Synced>) {
         self.push(Cmd::Sync { keysyms, done });
     }
 }
@@ -378,6 +388,8 @@ struct Worker {
     /// Per xkb keycode, the evdev key and synthesized modifiers its press emitted, replayed on
     /// release so a mid-stream keymap read cannot desync it.
     pressed: HashMap<u32, (u32, Vec<u32>)>,
+    /// When the last key was pressed, other than by [`EiInjector::tap`].
+    typed: Option<Instant>,
 }
 
 impl Worker {
@@ -410,6 +422,7 @@ impl Worker {
             devices: Vec::new(),
             mod_refs: HashMap::new(),
             pressed: HashMap::new(),
+            typed: None,
         };
         let _ = worker.context.flush();
 
@@ -708,10 +721,13 @@ impl Worker {
                 }
             }
             Cmd::Sync { keysyms, done } => {
-                let keys = self.keys_of(keysyms);
+                let synced = Synced {
+                    keys: self.keys_of(keysyms),
+                    quiet: self.typed.map(|at| at.elapsed()),
+                };
                 let callback = self.converter.connection().connection().sync(1);
                 self.converter.add_callback_handler(callback, move |_| {
-                    let _ = done.send(keys);
+                    let _ = done.send(synced);
                 });
                 let _ = self.context.flush();
             }
@@ -812,6 +828,7 @@ impl Worker {
                 self.tap(i, *evdev, false);
             }
             locks.latched = 0;
+            self.typed = Some(Instant::now());
         }
         for (_, evdev) in &lifted {
             self.tap(i, *evdev, true);
@@ -868,6 +885,7 @@ impl Worker {
             }
             kbd.key(evdev, key_state(true));
             self.pressed.insert(xkb_keycode, (evdev, mods));
+            self.typed = Some(Instant::now());
         } else if let Some((evdev, mods)) = self.pressed.remove(&xkb_keycode) {
             let kbd = self.devices[i].keyboard.as_ref().unwrap();
             kbd.key(evdev, key_state(false));
@@ -1217,7 +1235,8 @@ mod tests {
             ] {
                 let (tx, rx) = std::sync::mpsc::channel();
                 injector.sync(keysyms, tx);
-                assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(keys));
+                let synced = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(synced.keys, keys);
             }
             injector.tap(vec![221, 48]);
         });
@@ -1232,6 +1251,34 @@ mod tests {
                 "48 false"
             ]
         );
+    }
+
+    /// A sync tells how long the last key typed was before it, whichever way that was sent, and
+    /// counts neither a release, nor a text the layout does not have, nor a mark.
+    #[test]
+    fn a_sync_tells_how_long_no_key_was_typed() {
+        let pause = Duration::from_millis(60);
+        keys_sent("us", true, |injector| {
+            let quiet = || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                injector.sync(&[], tx);
+                rx.recv_timeout(Duration::from_secs(2)).unwrap().quiet
+            };
+            let text = |keysyms: &[u32], whole| {
+                let (tx, _rx) = std::sync::mpsc::channel();
+                injector.text(keysyms.to_vec(), whole, tx);
+            };
+            assert_eq!(quiet(), None);
+            injector.key(24, Some(0x71), true);
+            assert!(quiet().unwrap() < pause);
+            std::thread::sleep(pause);
+            injector.key(24, Some(0x71), false);
+            text(&[0x62, 0xe9], true);
+            injector.tap(vec![221]);
+            assert!(quiet().unwrap() >= pause);
+            text(&[0x62], true);
+            assert!(quiet().unwrap() < pause);
+        });
     }
 
     /// A minimal in-process EIS server on `sock`: it completes the handshake, offers one seat,
