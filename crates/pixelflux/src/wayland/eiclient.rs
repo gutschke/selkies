@@ -26,7 +26,8 @@
 //! keysym that keymap does not carry. On a directly driven Mutter that fallback is
 //! closed to characters, since another layout's key types another character, and text
 //! is typed here too, each character on the key that Mutter's active layout has for
-//! it (`Worker::type_text`).
+//! it (`Worker::type_text`). Its pointer is kept off GNOME's hot corner too, unless it is taken
+//! there ([`steps_off`]).
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -113,9 +114,10 @@ pub(crate) struct EiInjector {
 impl EiInjector {
     /// Bring up an injector over an EIS socket (from the portal's `ConnectToEIS`), returning it
     /// only once the handshake has bound a keyboard or a pointer. The worker thread owns the
-    /// socket for the session's life. With `exact`, a key whose character the compositor's layout
-    /// lacks is not pressed, where its raw keycode would type another character.
-    pub(crate) fn spawn(fd: OwnedFd, exact: bool) -> Result<Self, String> {
+    /// socket for the session's life. With `mutter`, the compositor is a directly driven Mutter: a
+    /// key whose character its layout lacks is not pressed, where its raw keycode would type
+    /// another character, and the pointer leaves an edge as [`steps_off`] says.
+    pub(crate) fn spawn(fd: OwnedFd, mutter: bool) -> Result<Self, String> {
         let stream = std::os::unix::net::UnixStream::from(fd);
         let context = ei::Context::new(stream).map_err(|e| format!("EIS context: {e}"))?;
         let (wake_rd, wake_wr) = wake_pipe()?;
@@ -129,7 +131,7 @@ impl EiInjector {
         let (q, a, r) = (queue.clone(), alive.clone(), ready.clone());
         std::thread::Builder::new()
             .name("pf-host-eis".into())
-            .spawn(move || Worker::run(context, wake_rd, q, a, r, exact))
+            .spawn(move || Worker::run(context, wake_rd, q, a, r, mutter))
             .map_err(|e| format!("spawn EIS thread: {e}"))?;
 
         let (lock, cvar) = &*ready;
@@ -312,6 +314,25 @@ fn abs_target<'a>(
         .map(|(i, _)| i)
 }
 
+/// Whether the pointer has to take a step down, and one to the right, before it goes from `at` to
+/// `to`, with `origin` the top left point of the monitor it is on; `at` is `None` if not known.
+///
+/// GNOME puts two barriers at its hot corner, down the left edge and along the top edge for the
+/// height of the panel, and Mutter lets nothing pass one but a motion straight away from it. One
+/// that goes sideways as well is cut short, and counts as a push on the corner with its whole
+/// length, which opens the overview. A Mutter without a monitor of its own starts with the pointer
+/// in that corner. From right to left the corner is at the right edge, which is one pixel beyond
+/// the last the pointer can be on, so that only the barrier along the top is in its way there.
+fn steps_off(at: Option<(f32, f32)>, origin: (f32, f32), to: (f32, f32)) -> (bool, bool) {
+    let Some(at) = at else {
+        return (true, true);
+    };
+    (
+        at.1 <= origin.1 && to.1 > at.1 && to.0 != at.0,
+        at.0 <= origin.0 && to.0 > at.0 && to.1 != at.1,
+    )
+}
+
 /// What of the compositor's keyboard state outlasts a key press.
 #[derive(Clone, Copy, Default)]
 struct Locks {
@@ -364,8 +385,10 @@ fn place_character(keymap: &xkb::Keymap, locks: Locks, wanted: u32) -> Option<(u
 }
 
 struct Worker {
-    /// Press no key that would type another character than the one meant.
-    exact: bool,
+    /// The compositor is a directly driven Mutter ([`EiInjector::spawn`]).
+    mutter: bool,
+    /// Where the last absolute motion left the pointer, unless something moved it since.
+    at: Option<(f32, f32)>,
     /// A character left out for want of a key was said.
     said: bool,
     context: ei::Context,
@@ -387,7 +410,7 @@ impl Worker {
         queue: Arc<Mutex<Vec<Cmd>>>,
         alive: Arc<AtomicBool>,
         ready: Ready,
-        exact: bool,
+        mutter: bool,
     ) {
         let resp = match ei_handshake_blocking(
             &context,
@@ -402,7 +425,8 @@ impl Worker {
             }
         };
         let mut worker = Worker {
-            exact,
+            mutter,
+            at: None,
             said: false,
             last_serial: resp.serial,
             converter: EiEventConverter::new(&context, resp),
@@ -625,6 +649,12 @@ impl Worker {
                         }
                         _ => (x, y),
                     };
+                    if self.mutter {
+                        self.step_off(x, y);
+                    }
+                    let regions = &self.devices[i].regions;
+                    let taken = regions.is_empty() || regions.iter().any(|r| holds(r, x, y));
+                    self.at = taken.then_some((x, y));
                     self.start(i);
                     self.devices[i]
                         .pointer_abs
@@ -635,15 +665,8 @@ impl Worker {
                 }
             }
             Cmd::MotionRelative { dx, dy } => {
-                if let Some(i) = self.ready_index(|d| d.pointer.is_some()) {
-                    self.start(i);
-                    self.devices[i]
-                        .pointer
-                        .as_ref()
-                        .unwrap()
-                        .motion_relative(dx, dy);
-                    self.frame(i);
-                }
+                self.at = None;
+                self.move_by(dx, dy);
             }
             Cmd::Button { button, pressed } => {
                 if let Some(i) = self.ready_index(|d| d.button.is_some()) {
@@ -715,6 +738,36 @@ impl Worker {
                 });
                 let _ = self.context.flush();
             }
+        }
+    }
+
+    fn move_by(&mut self, dx: f32, dy: f32) {
+        if let Some(i) = self.ready_index(|d| d.pointer.is_some()) {
+            self.start(i);
+            self.devices[i]
+                .pointer
+                .as_ref()
+                .unwrap()
+                .motion_relative(dx, dy);
+            self.frame(i);
+        }
+    }
+
+    /// Take the pointer clear of the hot corner's barriers on its way to (`x`, `y`). With a button
+    /// held too: a drag from an edge would be cut short as any other motion is.
+    fn step_off(&mut self, x: f32, y: f32) {
+        let origin = self.at.and_then(|(x, y)| {
+            let mut regions = self.devices.iter().flat_map(|d| &d.regions);
+            regions.find(|r| holds(r, x, y))
+        });
+        let origin = origin.map_or((0.0, 0.0), |r| (r.0 as f32, r.1 as f32));
+        let (down, right) = steps_off(self.at, origin, (x, y));
+        // Any length clears them, and the pointer is past the first before it takes the second.
+        if down {
+            self.move_by(0.0, 1.0);
+        }
+        if right {
+            self.move_by(1.0, 0.0);
         }
     }
 
@@ -847,7 +900,7 @@ impl Worker {
         let Some(i) = self.ready_index(|d| d.keyboard.is_some()) else {
             return;
         };
-        if self.exact && pressed && keysym.is_some_and(|sym| self.types_another(i, sym)) {
+        if self.mutter && pressed && keysym.is_some_and(|sym| self.types_another(i, sym)) {
             if !self.said {
                 self.said = true;
                 eprintln!(
@@ -1129,14 +1182,14 @@ mod tests {
     /// The key events an injector sends a server whose keyboard has `layout`.
     fn keys_sent(
         layout: &'static str,
-        exact: bool,
+        mutter: bool,
         inject: impl FnOnce(&EiInjector),
     ) -> Vec<String> {
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let server = eis_server(server_sock, vec![vec![]], Some(layout), seen.clone());
         let injector =
-            EiInjector::spawn(OwnedFd::from(client_sock), exact).expect("injector binds a device");
+            EiInjector::spawn(OwnedFd::from(client_sock), mutter).expect("injector binds a device");
         inject(&injector);
         std::thread::sleep(Duration::from_millis(300));
         drop(injector);
@@ -1321,6 +1374,7 @@ mod tests {
                                 m.dy_absolute as i32
                             ));
                         }
+                        EisRequest::PointerMotion(m) => log.push(format!("rel {} {}", m.dx, m.dy)),
                         EisRequest::Button(b) => log.push(format!(
                             "button {} {}",
                             b.button,
@@ -1438,5 +1492,136 @@ mod tests {
             got.contains(&"abs 1 1278 1969".to_string()),
             "fraction placed in the bottom monitor's region: {got:?}"
         );
+    }
+
+    /// The motions an injector sends a server with one device per entry of `regions`.
+    fn motions_sent(
+        mutter: bool,
+        regions: &[Vec<Rect>],
+        inject: impl FnOnce(&EiInjector),
+    ) -> Vec<String> {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = eis_server(server_sock, regions.to_vec(), None, seen.clone());
+        let injector =
+            EiInjector::spawn(OwnedFd::from(client_sock), mutter).expect("injector binds a device");
+        std::thread::sleep(Duration::from_millis(100));
+        inject(&injector);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(injector);
+        server.join().unwrap();
+        let seen = seen.lock().unwrap();
+        seen.iter().filter(|l| *l != "start").cloned().collect()
+    }
+
+    /// A fresh Mutter has the pointer in GNOME's hot corner, and so may a hand have left it at the
+    /// edges beside: the first motion away must not open the overview. It clears one barrier, then
+    /// the other, each straight away from it.
+    #[test]
+    fn the_pointer_leaves_the_hot_corner_one_barrier_at_a_time() {
+        let screen = [vec![(0, 0, 1280, 720)]];
+        let got = motions_sent(true, &screen, |i| {
+            let to = |x, y| i.pointer_motion_abs(x, y, None);
+            to(672.0, 380.0);
+            to(0.0, 10.0);
+            to(672.0, 380.0);
+            to(20.0, 0.0);
+            to(672.0, 380.0);
+            i.pointer_motion_abs(0.0, 0.0, Some((0.0, 0.0)));
+            i.pointer_button(0x110, true);
+            to(672.0, 380.0);
+            i.pointer_motion(-900.0, -900.0);
+            to(672.0, 380.0);
+        });
+        assert_eq!(
+            got,
+            [
+                "rel 0 1",
+                "rel 1 0",
+                "abs 0 672 380",
+                "abs 0 0 10",
+                "rel 1 0",
+                "abs 0 672 380",
+                "abs 0 20 0",
+                "rel 0 1",
+                "abs 0 672 380",
+                "abs 0 0 0",
+                "button 272 true",
+                "rel 0 1",
+                "rel 1 0",
+                "abs 0 672 380",
+                "rel -900 -900",
+                "rel 0 1",
+                "rel 1 0",
+                "abs 0 672 380",
+            ]
+        );
+    }
+
+    /// What goes into the corner, along an edge, or straight away from it is sent as it is.
+    #[test]
+    fn the_pointer_goes_into_the_hot_corner_and_along_the_edges_unaided() {
+        let path = [
+            (300.0, 300.0),
+            (2.0, 2.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 30.0),
+            (0.0, 5.0),
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 20.0),
+            (90.0, 20.0),
+        ];
+        let got = motions_sent(true, &[vec![(0, 0, 1280, 720)]], |i| {
+            for (x, y) in path {
+                i.pointer_motion_abs(x, y, None);
+            }
+        });
+        let sent: Vec<_> = path.iter().map(|(x, y)| format!("abs 0 {x} {y}")).collect();
+        assert_eq!(got[2..], sent);
+    }
+
+    /// Each monitor with nothing left of it and above has a corner of its own, which is at that
+    /// monitor's edges; what Mutter drops moves nothing.
+    #[test]
+    fn the_hot_corner_of_another_monitor_is_at_its_own_edges() {
+        let screens = [vec![(0, 900, 1280, 720)], vec![(1280, 100, 1280, 720)]];
+        let got = motions_sent(true, &screens, |i| {
+            let to = |x, y| i.pointer_motion_abs(x, y, None);
+            to(1280.0, 100.0);
+            to(1500.0, 300.0);
+            to(0.0, 900.0);
+            to(1500.0, 300.0);
+            to(500.0, 100.0);
+            to(1500.0, 400.0);
+        });
+        assert_eq!(
+            got[2..],
+            [
+                "abs 1 1280 100",
+                "rel 0 1",
+                "rel 1 0",
+                "abs 1 1500 300",
+                "abs 0 0 900",
+                "rel 1 0",
+                "abs 1 1500 300",
+                "abs 0 500 100",
+                "rel 0 1",
+                "rel 1 0",
+                "abs 1 1500 400",
+            ]
+        );
+    }
+
+    /// Another compositor has no such corner, and gets the motions alone.
+    #[test]
+    fn the_pointer_takes_no_steps_on_other_compositors() {
+        let got = motions_sent(false, &[vec![(0, 0, 1280, 720)]], |i| {
+            i.pointer_motion_abs(0.0, 0.0, None);
+            i.pointer_motion_abs(672.0, 380.0, None);
+        });
+        assert_eq!(got, ["abs 0 0 0", "abs 0 672 380"]);
     }
 }
