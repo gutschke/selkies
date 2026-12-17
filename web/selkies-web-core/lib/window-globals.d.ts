@@ -55,6 +55,11 @@ declare global {
     setSinkId(sinkId: string): Promise<void>;
   }
 
+  interface MediaDevices {
+    /** The browser's own list of audio outputs, which Firefox shows from a click and without a microphone. */
+    selectAudioOutput?(): Promise<MediaDeviceInfo>;
+  }
+
   interface VideoEncoderConfig {
     /** The H.265 bitstream format, where the platform encodes it. */
     hevc?: { format: 'annexb' | 'hevc' };

@@ -44,7 +44,7 @@ import { FRAMERATE_DISPLAY, followsDisplay, framerateLabel, matchDisplay } from 
 import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettingPinned, HIDPI_SPEC, RATE_CONTROL_SPEC,
     USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC, VIDEO_STREAMING_MODE_SPEC,
     USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
-    tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
+    captureAllowed, tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
     RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
     KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
@@ -540,12 +540,16 @@ export function useStreamSettings() {
         if (!storedAllowed && !s_scaling_dpi.overridden && derived !== serverVal) debouncedPostSetting({ scaling_dpi: derived });
     }, [serverSettings, streamMode, debouncedPostSetting, isWebrtc]);
 
-    const audioDevicesRequested = useRef(false);
+    const microphoneAllowed = captureAllowed(serverSettings, 'microphone');
+    /** Whether the lists were last requested with a microphone, null before any request. */
+    const audioDevicesRequested = useRef<boolean | null>(null);
     /**
-     * Populates the audio device lists once. Enumerating labeled devices
-     * needs a getUserMedia grant, so this runs only when the audio panel is
-     * actually shown: merely opening the settings must not raise a microphone
-     * permission prompt.
+     * Populates the audio device lists, once and again when the server's
+     * settings start or stop allowing a microphone. Enumerating labeled
+     * devices needs a getUserMedia grant, so this runs only when the audio
+     * panel is actually shown: merely opening the settings must not raise a
+     * microphone permission prompt. Where the server takes no microphone none
+     * is asked for, and the lists hold what the browser names without one.
      *
      * Output selection is probed on the sink the active core plays through,
      * `HTMLMediaElement.setSinkId` for the WebRTC core's video element and
@@ -555,8 +559,8 @@ export function useStreamSettings() {
      * nothing.
      */
     const ensureAudioDevices = useCallback(() => {
-        if (audioDevicesRequested.current) return;
-        audioDevicesRequested.current = true;
+        if (audioDevicesRequested.current === microphoneAllowed) return;
+        audioDevicesRequested.current = microphoneAllowed;
         void (async () => {
             setIsLoadingAudioDevices(true);
             setAudioDeviceError(null);
@@ -566,8 +570,10 @@ export function useStreamSettings() {
                 || (!isWebrtc && typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype);
             setIsOutputSelectionSupported(supportsSinkId);
             try {
-                const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                tempStream.getTracks().forEach(track => track.stop());
+                if (microphoneAllowed) {
+                    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    tempStream.getTracks().forEach(track => track.stop());
+                }
                 const devices = await navigator.mediaDevices.enumerateDevices();
                 const inputs: AudioDevice[] = [];
                 const outputs: AudioDevice[] = [];
@@ -591,12 +597,23 @@ export function useStreamSettings() {
                 setIsLoadingAudioDevices(false);
             }
         })();
-    }, [isWebrtc]);
+    }, [isWebrtc, microphoneAllowed]);
 
     const selectAudioDevice = (context: "input" | "output", deviceId: string) => {
         if (context === "input") setSelectedInputDeviceId(deviceId);
         else setSelectedOutputDeviceId(deviceId);
         window.postMessage({ type: 'audioDeviceSelected', context, deviceId }, window.location.origin);
+    };
+
+    /** Picks the output in the browser's own list; one closed without a pick changes nothing. */
+    const chooseAudioOutput = async () => {
+        try {
+            const { deviceId, label } = await navigator.mediaDevices.selectAudioOutput!();
+            setAudioOutputDevices([{ deviceId, label }]);
+            selectAudioDevice("output", deviceId);
+        } catch (err) {
+            console.warn('No audio output picked:', err);
+        }
     };
 
     /** The core persists scaleLocallyManual itself when it applies the message. */
@@ -803,6 +820,7 @@ export function useStreamSettings() {
         resolutionControls: !serverSettings?.manual_resolution?.locked && (isSecondaryDisplay || serverSettings?.enable_resize?.value !== false),
         videoPanel: renderable.videoSettings,
         audioPanel: renderable.audioSettings,
+        audioInput: microphoneAllowed,
         screenPanel: renderable.screenSettings,
     };
 
@@ -849,6 +867,8 @@ export function useStreamSettings() {
         setAudioBitRate: (value: number) => storeAndPost('audio_bitrate', value, setAudioBitRate),
         audioInputDevices, audioOutputDevices, selectedInputDeviceId, selectedOutputDeviceId, isOutputSelectionSupported,
         audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, selectAudioDevice,
+        /** Null where the page lists the outputs itself: the browser names them with a microphone, or has no list of its own. */
+        chooseAudioOutput: !microphoneAllowed && navigator.mediaDevices?.selectAudioOutput ? chooseAudioOutput : null,
         antiAliasing, toggleAntiAliasing,
         useBrowserCursors: effectiveCursor !== null ? effectiveCursor : useBrowserCursors,
         /**
