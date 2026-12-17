@@ -37,6 +37,8 @@ struct Daemon {
     open: bool,
     dropped: u32,
     seen: Vec<String>,
+    /// When each text came.
+    came: Vec<Instant>,
     /// The `PanelExtension` events sent: the shortcut, and whether the engine is told.
     off: Vec<(String, bool)>,
     /// What was answered to a key no engine took.
@@ -203,6 +205,7 @@ async fn answer_calls(sock: UnixStream, state: Shared) -> Option<()> {
                 };
                 let mut d = state.lock().unwrap();
                 d.seen.push(s.to_string());
+                d.came.push(Instant::now());
                 d.stuck |= d.jams;
                 d.dropped += u32::from(std::mem::replace(&mut d.open, true));
                 continue;
@@ -266,9 +269,38 @@ impl Shell {
                 keys.into_iter()
                     .for_each(|k| self.keys.send(Ok(k)).unwrap())
             },
+            pause: Duration::ZERO,
             answer: &|_| Ok(()),
         };
         ibus.commit(text, &desk, until)
+    }
+
+    /// Behind a key sent `pause` too late for the text to follow at once, to a Shell whose `n`-th
+    /// answer is `answer(n, until)`. Also when it gave each.
+    fn commit_behind(
+        &self,
+        ibus: &mut IBus,
+        text: &str,
+        (pause, until): (Duration, Instant),
+        answer: &dyn Fn(usize, Instant) -> Result<(), Failure>,
+    ) -> (Result<Option<String>, Failure>, Vec<Instant>) {
+        let answered = std::cell::RefCell::new(Vec::new());
+        let desk = Desk {
+            marks: &[0, 1, 2, 3],
+            tap: &|keys| {
+                keys.into_iter()
+                    .for_each(|k| self.keys.send(Ok(k)).unwrap())
+            },
+            pause,
+            answer: &|until| {
+                let n = answered.borrow().len();
+                let answer = answer(n, until);
+                answered.borrow_mut().push(Instant::now());
+                answer
+            },
+        };
+        let done = ibus.commit(text, &desk, until);
+        (done, answered.into_inner())
     }
 }
 
@@ -306,6 +338,62 @@ fn text_stays_behind_the_keys_of_a_slow_shell() {
     assert_eq!(d.seen, ["take", "a", "b", SHRUG, "take", "c", "d", SHRUG]);
     let marks = |m: &&(String, bool)| m.0.starts_with(MARK) && !m.1;
     assert_eq!(d.off.iter().filter(marks).count(), 2, "{:?}", d.off);
+}
+
+/// Only the time since the last key counts, and after 30 ms there is none left to wait.
+#[test]
+fn the_pause_counts_from_the_last_key() {
+    let ms = Duration::from_millis;
+    let left = [None, Some(0), Some(10), Some(30), Some(500)].map(|quiet| pause(quiet.map(ms)));
+    assert_eq!(left, [0, 30, 20, 0, 0].map(ms));
+}
+
+/// The pause begins when the Shell has passed the keys on, and is not repeated for each piece.
+#[test]
+fn a_window_gets_time_for_the_key_before_a_text() {
+    let (mut ibus, daemon) = daemon(Some(SHELL), 1);
+    let shell = Shell::new(&daemon, Duration::ZERO);
+    let wait = Duration::from_millis(300);
+    let busy = |n, _| {
+        if n < 2 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    };
+    let text = "a日".repeat(2500);
+    let (done, answered) = shell.commit_behind(&mut ibus, &text, (wait, soon()), &busy);
+    assert_eq!(done, Ok(None));
+    {
+        let d = daemon.lock().unwrap();
+        assert_eq!(d.seen[1..].concat(), text);
+        assert!(d.came[0] - answered[1] >= wait);
+        assert!(d.came[2] - d.came[0] < wait, "each piece waited");
+    }
+    // Without a key before it nothing is asked ahead of the text.
+    daemon.lock().unwrap().answer = 4;
+    let at_once = (Duration::ZERO, soon());
+    let (done, answered) = shell.commit_behind(&mut ibus, "é", at_once, &|_, _| Ok(()));
+    assert_eq!(done, Ok(None));
+    assert!(*daemon.lock().unwrap().came.last().unwrap() <= answered[0]);
+}
+
+/// Neither the pause nor a Shell that does not answer during it costs the text.
+#[test]
+fn the_pause_loses_no_text() {
+    let (mut ibus, daemon) = daemon(Some(SHELL), 1);
+    let shell = Shell::new(&daemon, Duration::ZERO);
+    let late = |n, until: Instant| {
+        if n > 0 {
+            return Ok(());
+        }
+        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        Err(Failure::Late)
+    };
+    let wait = Duration::from_millis(400);
+    let within = Instant::now() + wait;
+    let (done, _) = shell.commit_behind(&mut ibus, SHRUG, (wait, within), &late);
+    assert_eq!(done, Ok(None));
+    assert_eq!(daemon.lock().unwrap().seen, ["take", SHRUG]);
 }
 
 /// An engine that tells nothing costs one wait, not one for each text, and loses none.
@@ -418,6 +506,7 @@ impl Worker {
         let request = Request {
             text: text.into(),
             marks: Vec::new(),
+            pause: Duration::ZERO,
             until: Instant::now() + LIMIT,
             reply,
         };
