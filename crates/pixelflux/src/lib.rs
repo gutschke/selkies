@@ -926,6 +926,26 @@ pub enum ThreadCommand {
     GetKeyboardState {
         reply: std::sync::mpsc::Sender<(Vec<u32>, u32)>,
     },
+    /// Type characters, by keysym, on the keys the host compositor's own layout has for them,
+    /// behind every key injected before; replies with how many it has none for, or hangs up where
+    /// no host session can type. With `whole`, nothing is typed where that is any.
+    TypeHostText {
+        keysyms: Vec<u32>,
+        whole: bool,
+        dropped: std::sync::mpsc::Sender<usize>,
+    },
+    /// Ack once the host compositor has taken in the input injected before this, for text that
+    /// next reaches its clients by another path, with the keys (evdev) its layout has for
+    /// `keysyms`, or none where it lacks one, and the time since the last one typed; hangs up where
+    /// no libei carries the input.
+    SyncHostInput {
+        keysyms: &'static [u32],
+        done: std::sync::mpsc::Sender<crate::wayland::eiclient::Synced>,
+    },
+    /// Press and release these keys (evdev) in the host compositor, behind all input before.
+    TapHostKeys {
+        keys: Vec<u32>,
+    },
     /// Ack once the events of every previously queued command went out on the clients'
     /// sockets, for a caller that next reaches a client by another path (KWin's fake input).
     SyncSeat {
@@ -3456,6 +3476,25 @@ fn start_capture_on_display(
         settings.width &= !1;
         settings.height &= !1;
     }
+    // A directly driven Mutter scales its monitor as the display is scaled, with a scale it
+    // offers for the size, which gives up a few pixels where that takes it.
+    let monitor_scale = (!settings.wayland_host_display.is_empty()
+        && crate::wayland::portal::mutter_direct())
+    .then(|| {
+        let (size, scale) = crate::wayland::mutterclient::fit_scale(
+            (settings.width, settings.height),
+            settings.scale,
+            settings.codec.is_video(),
+        );
+        if size != (settings.width, settings.height) || f64::from(scale) != settings.scale {
+            println!(
+                "[HostCapture] display {display_id}: {}x{} at scale {:.3} asked for; Mutter gets {}x{} at {scale:.3}.",
+                settings.width, settings.height, settings.scale, size.0, size.1
+            );
+        }
+        (settings.width, settings.height) = size;
+        scale
+    });
 
     // Tear down this display's previous capture first; its hardware sessions are the
     // reuse candidates below (zero-copy inline, readback via the encode config).
@@ -3830,11 +3869,11 @@ fn start_capture_on_display(
     if host_capture && let Some(host) = &state.host {
         let epoch = host.start_capture(
             display_id,
-            settings.width,
-            settings.height,
+            (settings.width, settings.height),
             video_encoder.as_ref().map(FrameEncoder::dmabuf_reader),
             settings.capture_cursor,
             settings.target_fps,
+            monitor_scale,
         );
         state.host_layout_pending.insert(
             display_id,
@@ -8261,6 +8300,25 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     .unwrap_or_default();
                 let _ = reply.send((pressed, mods));
             }
+            ThreadCommand::TypeHostText {
+                keysyms,
+                whole,
+                dropped,
+            } => {
+                if let Some(host) = &state.host {
+                    host.type_text(keysyms, whole, dropped);
+                }
+            }
+            ThreadCommand::SyncHostInput { keysyms, done } => {
+                if let Some(host) = &state.host {
+                    host.sync_input(keysyms, done);
+                }
+            }
+            ThreadCommand::TapHostKeys { keys } => {
+                if let Some(host) = &state.host {
+                    host.tap_keys(keys);
+                }
+            }
             ThreadCommand::SyncSeat { reply } => {
                 let _ = state.dh.flush_clients();
                 let _ = reply.send(());
@@ -9729,6 +9787,41 @@ impl Compositor {
             .unwrap_or(false))
     }
 
+    /// Type characters, by keysym, on the keys the host compositor's layout has for them; how many
+    /// it has none for. With `whole`, nothing is typed where that is any.
+    pub fn type_host_text(&self, keysyms: Vec<u32>, whole: bool) -> Result<usize, Error> {
+        let (dropped, answer) = std::sync::mpsc::channel::<usize>();
+        self.send(ThreadCommand::TypeHostText {
+            keysyms,
+            whole,
+            dropped,
+        })
+        .map_err(|e| Error::Compositor(format!("Failed to type text: {e}")))?;
+        answer
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| Error::Unavailable("the host session types no text".into()))
+    }
+
+    /// Wait until the host compositor has taken in the input injected before this: the keys
+    /// (evdev) its layout has for `keysyms`, none where it lacks one of them, with the time since
+    /// the last one typed, or `None` where it did not answer by `until`.
+    pub(crate) fn sync_host_input(
+        &self,
+        keysyms: &'static [u32],
+        until: Instant,
+    ) -> Option<crate::wayland::eiclient::Synced> {
+        let (done, wait) = std::sync::mpsc::channel();
+        self.send(ThreadCommand::SyncHostInput { keysyms, done })
+            .ok()?;
+        wait.recv_timeout(until.saturating_duration_since(Instant::now()))
+            .ok()
+    }
+
+    /// Press and release these keys (evdev) in the host compositor, behind all input before.
+    pub(crate) fn tap_host_keys(&self, keys: Vec<u32>) {
+        let _ = self.send(ThreadCommand::TapHostKeys { keys });
+    }
+
     /// Wait until the events of the input injected before this went out on the clients'
     /// sockets, at most 2 s.
     pub fn sync_seat(&self) -> Result<(), Error> {
@@ -10861,6 +10954,35 @@ impl ScreenCapture {
         }
     }
 
+    /// Type characters, by keysym, into a directly driven Mutter: on the keys of its active layout
+    /// where that has them all, else committed as text through the desktop's IBus, where what has
+    /// the focus takes that. Where it does not, those the layout has are typed, and how many it
+    /// has none for is returned; they are left out, since nothing Mutter offers can type them.
+    /// [`Error::Unavailable`], with nothing typed, without its EIS socket. Blocking.
+    pub fn type_keysyms_mutter(&self, keysyms: &[u32]) -> Result<usize, Error> {
+        let host =
+            running_compositor().ok_or_else(|| Error::Unavailable("no compositor runs".into()))?;
+        if host.type_host_text(keysyms.to_vec(), true)? == 0 {
+            return Ok(0);
+        }
+        let mut left_out = 0;
+        for (text, keysyms) in crate::wayland::ibuscommit::runs(keysyms) {
+            let committed = text.is_some_and(|text| {
+                use crate::wayland::ibuscommit::{LIMIT, MARKS, commit, pause};
+                let until = Instant::now() + LIMIT;
+                host.sync_host_input(&MARKS, until)
+                    .ok_or_else(|| "the desktop does not take its input in".to_string())
+                    .and_then(|synced| commit(&text, synced.keys, pause(synced.quiet), until))
+                    .inspect_err(|e| eprintln!("[HostCapture] Text not committed: {e}."))
+                    .is_ok()
+            });
+            if !committed {
+                left_out += host.type_host_text(keysyms.to_vec(), false)?;
+            }
+        }
+        Ok(left_out)
+    }
+
     /// Scale the app compositor's `index`-th screen, so its applications draw
     /// larger while the capture keeps its full resolution. False when that
     /// compositor manages no outputs for clients (KWin), whose scale follows
@@ -11010,14 +11132,28 @@ impl ScreenCapture {
         .map_err(Error::Capture)
     }
 
+    /// Let the session of a directly driven Mutter (`PIXELFLUX_MUTTER_DIRECT`) carry the clipboard
+    /// from now on. Until then that session never has its clipboard enabled, and the
+    /// `clipboard_*_app` calls find nothing and refuse to write; the other app compositors, whose
+    /// clipboard is reached per call, need no leave.
+    pub fn allow_app_clipboard(&self) {
+        crate::wayland::mutterclip::allow();
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     pub fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, Error> {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::types().map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::list_types(&app_socket_path(display)?)).map_err(Error::Capture)
     }
 
     /// The app compositor selection's payload for `mime`, or None when nothing is
     /// copied or the selection does not offer that mime.
     pub fn clipboard_read_app(&self, display: &str, mime: &str) -> Result<Option<Vec<u8>>, Error> {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::read(mime).map_err(Error::Capture);
+        }
         let data = (crate::wayland::dcclient::read(&app_socket_path(display)?, mime))
             .map_err(Error::Capture)?;
         Ok(data)
@@ -11030,6 +11166,9 @@ impl ScreenCapture {
         display: &str,
         entries: Vec<(String, Vec<u8>)>,
     ) -> Result<(), Error> {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::write(entries).map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::write(&app_socket_path(display)?, entries))
             .map_err(Error::Capture)
     }
@@ -11043,16 +11182,25 @@ impl ScreenCapture {
         } else {
             0.0
         });
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::served(after, timeout);
+        }
         crate::wayland::dcclient::served(after, timeout)
     }
 
     /// Drop the app compositor's selection.
     pub fn clipboard_clear_app(&self, display: &str) -> Result<(), Error> {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::clear().map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::clear(&app_socket_path(display)?)).map_err(Error::Capture)
     }
 
     /// Stop the selection watch for `display` (no-op without one).
     pub fn clipboard_unwatch_app(&self, display: &str) {
+        if crate::wayland::portal::mutter_direct() {
+            return crate::wayland::mutterclip::unwatch();
+        }
         if let Ok(path) = app_socket_path(display) {
             crate::wayland::dcclient::unwatch(&path);
         }
@@ -11532,6 +11680,10 @@ impl ScreenCapture {
         display: &str,
         watch: Arc<dyn crate::sink::SelectionWatch>,
     ) -> Result<(), Error> {
+        if crate::wayland::portal::mutter_direct() {
+            crate::wayland::mutterclip::watch(watch);
+            return Ok(());
+        }
         crate::wayland::dcclient::watch(&app_socket_path(display)?, watch).map_err(Error::Capture)
     }
 }
@@ -11602,6 +11754,7 @@ pub fn shutdown() {
     *PENDING_CURSOR_CALLBACK.lock().unwrap() = None;
     crate::x11::cursor::shutdown();
     crate::wayland::dcclient::unwatch_all();
+    crate::wayland::mutterclip::unwatch();
     let x11: Vec<Arc<crate::x11::Controls>> = live_x11().lock().unwrap().iter().cloned().collect();
     for c in &x11 {
         c.stop.store(true, Ordering::Relaxed);

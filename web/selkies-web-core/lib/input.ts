@@ -34,10 +34,10 @@
  * shortcut's key whose keyup the OS swallowed is let go once its modifiers
  * are up and the autorepeat a held key would give is overdue; an Alt chord's
  * key goes at once while the session has shown no autorepeat of its kind. IME
- * composition streams the preedit as momentary presses diffed per codepoint;
- * a shortcut chord pressed mid-composition is held until the commit lands so
- * it applies after the text. A soft keyboard types into the off-screen assist
- * field, whose value is mirrored to the server by the same diff and emptied
+ * composition is shown on the page, at the overlay's caret, and only its commit
+ * is sent; a shortcut chord pressed mid-composition is held until the commit
+ * lands so it applies after the text. A soft keyboard types into the off-screen
+ * assist field, whose value is mirrored to the server as a diff and emptied
  * once nothing composes in it. Chords on non-Latin layouts resolve from the
  * physical key position, and a chord whose modifier keydown never reached the
  * server is sent self-contained, wrapped in the missing modifiers. macOS
@@ -266,6 +266,9 @@ interface TwoFingerGesture {
 }
 
 /** A key or pointer event read for the modifiers it reports held; a pointer event carries no key fields. */
+/** A remote text caret, in server pixels of this page's display (`Input.onCaret`). */
+interface ServerCaret { x: number; y: number; w: number; h: number; }
+
 type ModifierEvent = KeyboardEvent | (MouseEvent & { isComposing?: undefined; keyCode?: undefined; key?: undefined });
 
 /** A mouse or pointer event as the button and motion handler reads it; a mouse event predicts nothing. */
@@ -451,6 +454,9 @@ const FLICK_INTERVAL_MIN_MS = 16;
  * the caret, so they land under the remote text field clicked into.
  */
 const COMPOSITION_LINE_PX = 24;
+
+/** The smallest and the largest text, in CSS pixels, of the box a composition is shown in (`_showComposition`). */
+const COMPOSITION_FONT_PX = [13, 17] as const;
 
 /**
  * Slack, in milliseconds, past the time a held key's next autorepeat is due
@@ -1593,6 +1599,8 @@ const browser = {
     isIOS: function(): boolean { return /iPod|iPhone|iPad/.test(navigator.platform); },
     isWindows: function(): boolean { return /Win/.test(navigator.platform); },
     isLinux: function(): boolean { return /Linux/.test(navigator.platform); },
+    /** ChromeOS, whose platform reads Linux: only the user agent names it. */
+    isChromeOS: function(): boolean { return /\bCrOS\b/.test(navigator.userAgent); },
     /** macOS proper, a narrower question than `isMac` (util.ts). */
     isMacDesktop,
     /**
@@ -1910,7 +1918,11 @@ export class Input {
     _latestMouseY!: number;
     displayId!: string;
     _echo!: { display: string; x: number; y: number; scale: number; seq: number; maxX: number; maxY: number; } | null;
-    _serverCaret!: { x: number; y: number; w: number; h: number; } | null;
+    _serverCaret!: ServerCaret | null;
+    /** The last click on the stream no key has followed, with the caret lines known before it (`_staleCaret`). */
+    _caretClick!: { x: number; y: number; lines: string[]; held: ServerCaret | null; } | null;
+    /** The lines the latest carets stood on, the newest last. */
+    _caretLines!: string[];
     _echoDeltas!: EchoDelta[];
     _echoComposited!: boolean;
     fingerScroll!: boolean;
@@ -1997,6 +2009,8 @@ export class Input {
     _altKeysymByCode!: Map<string, number | null>;
     isComposing!: boolean;
     compositionString!: string;
+    /** The box the text being composed is shown in (`_showComposition`), while there is any. */
+    _compositionBox!: HTMLElement | null;
     _suppressDeadComposition!: boolean;
     _suppressDeadCompositionArmedAt!: number;
     _pendingChord!: PendingChord | null;
@@ -2081,6 +2095,8 @@ export class Input {
         this._echoDeltas = [];
         /** The remote text caret on this page's display, in server pixels (`onCaret`). */
         this._serverCaret = null;
+        this._caretClick = null;
+        this._caretLines = [];
         /** Whether this page has the server composite the cursor, where no echo came. */
         this._echoComposited = false;
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
@@ -2216,6 +2232,7 @@ export class Input {
         this._altKeysymByCode = new Map();
         this.isComposing = false;
         this.compositionString = "";
+        this._compositionBox = null;
         /** True while suppressing a macOS Option dead-key composition under `macOptionAsAlt`. */
         this._suppressDeadComposition = false;
         /** Timestamp of a macOS Option dead-key keydown that may trigger a composition immediately after. */
@@ -2560,6 +2577,7 @@ export class Input {
             finalKeysymToSend = NumpadTranslations_NumLockOff[keysym];
         }
         if (down) {
+            this._trustCaret(keysym);
             this._keyDownList[code] = finalKeysymToSend;
         } else {
             if (!(code in this._keyDownList)) {
@@ -2606,6 +2624,7 @@ export class Input {
      */
     _sendMomentaryKey(keysym: number | null): void {
         if (keysym === null) return;
+        this._trustCaret(keysym);
         this._noteChordKey(keysym);
         this.send("kd," + keysym);
         this.send("ku," + keysym);
@@ -2714,9 +2733,49 @@ export class Input {
     onCaret(action: string): void {
         const fields = action.split(',');
         const [x, y, w, h] = fields.slice(2, 6).map(Number);
-        this._serverCaret = (fields.length >= 6 && fields[1] === this.displayId &&
-                             [x, y, w, h].every(Number.isFinite)) ? { x, y, w, h } : null;
-        this._placeServerCaret();
+        const caret = (fields.length >= 6 && fields[1] === this.displayId &&
+                       [x, y, w, h].every(Number.isFinite)) ? { x, y, w, h } : null;
+        const click = this._caretClick;
+        if (caret && click && this._staleCaret(caret)) {
+            click.held = caret;
+            return;
+        }
+        this._serverCaret = caret;
+        if (caret) {
+            if (click) click.held = null;
+            const line = `${y},${h}`;
+            this._caretLines = [...this._caretLines.filter((known) => known !== line), line].slice(-8);
+            this._placeServerCaret();
+        } else if (click) {
+            // The click took the focus elsewhere: until a caret is told from there, it is where the click was.
+            this._anchorComposition(click.x, click.y);
+        }
+    }
+
+    /**
+     * Whether a caret told after a click is that of the field left by it: it
+     * stands on a line known from before, and the click was on another. Firefox
+     * tells the old field's caret when the new one takes the focus, and the new
+     * one's with the first key.
+     * @param caret
+     */
+    _staleCaret(caret: ServerCaret): boolean {
+        const click = this._caretClick;
+        const box = this._streamBox();
+        if (!click || !box || !click.lines.includes(`${caret.y},${caret.h}`)) return false;
+        const at = (click.y - box.top) * box.scaleY;
+        return at < caret.y - caret.h / 2 || at > caret.y + caret.h * 1.5;
+    }
+
+    /** A key typed after a click ends the doubt over the carets told since (`_staleCaret`). */
+    _trustCaret(keysym: number): void {
+        const click = this._caretClick;
+        if (!click || (keysym >= KeyTable.XK_Shift_L && keysym <= KeyTable.XK_Hyper_R)) return;
+        this._caretClick = null;
+        if (click.held) {
+            this._serverCaret = click.held;
+            this._placeServerCaret();
+        }
     }
 
     /**
@@ -2730,6 +2789,20 @@ export class Input {
         if (!caret || !box || !(box.scaleX > 0) || !(box.scaleY > 0)) return;
         this._anchorComposition(box.left + caret.x / box.scaleX, box.top + (caret.y + caret.h / 2) / box.scaleY,
                                 Math.max(caret.h / box.scaleY, COMPOSITION_LINE_PX / 3));
+    }
+
+    /**
+     * Gives the IME the overlay again, on a click on the stream and when the
+     * window gets the focus. On ChromeOS, keys have been seen to pass the
+     * input method by while the field had the focus, through clicks on it and
+     * a visit to the address bar; so there it is left and taken again, which
+     * makes it a new field to the input method.
+     */
+    _renewCompositionHost(): void {
+        const el = this.element;
+        if (this.isComposing) return;
+        if (browser.isChromeOS() && el && document.activeElement === el) el.blur();
+        if (document.activeElement !== el) this._focusCompositionHost();
     }
 
     /** Focuses the overlay element so the IME composes there, unless a real form field (dashboard inputs) holds focus. */
@@ -3041,6 +3114,8 @@ export class Input {
         if (this._targetHasClass(event.target, WHITELIST_CLASS)) return;
         if (!this._guac_markEvent(event)) return;
         this._chordKeySent = false;
+        // Keys are taken from the window, so they reach the stream with no field focused too, where no IME sees them.
+        if (event.isTrusted && document.activeElement === document.body) this._focusCompositionHost();
         this._releaseDesyncedModifiers(event);
         const keycode = KeyboardUtil.getKeyCode(event);
         // An autorepeat shows a doubted key held, even one the heal above just doubted.
@@ -3079,9 +3154,9 @@ export class Input {
                         if (optionChord) {
                             if (this.isComposing) {
                                 // WebKit starts the dead-key composition and streams its
-                                // accent before keydown arrives: erase it and suppress the
+                                // accent before keydown arrives: hide it and suppress the
                                 // rest of this composition.
-                                this._updateCompositionText("");
+                                this._showComposition("");
                                 this._suppressDeadComposition = true;
                             } else {
                                 this._suppressDeadCompositionArmedAt = performance.now();
@@ -3343,14 +3418,52 @@ export class Input {
     }
 
     /**
-     * Streams a preedit change as backspaces and momentary presses, diffed
-     * per codepoint rather than UTF-16 unit: an astral character is one keysym
-     * and one backspace on the server, and its surrogate halves are not
-     * keysyms.
-     * @param newText
+     * Shows the text being composed in a box on the page, on the overlay's
+     * caret line (`_anchorComposition`), and sends nothing. Typed into the
+     * remote program as keys and taken back with BackSpace, it would be acted
+     * on there: an inline completion swallows the first BackSpace, so a letter
+     * stayed behind, and an editor takes the letters for commands.
+     * @param text The preedit as it stands; empty hides the box.
      */
-    _updateCompositionText(newText: string): void {
-        this.compositionString = this._streamTextDiff(this.compositionString, newText || "", true);
+    _showComposition(text: string): void {
+        this.compositionString = text || "";
+        let box = this._compositionBox;
+        if (!this.compositionString) {
+            if (box) box.remove();
+            this._compositionBox = null;
+            return;
+        }
+        if (!box) {
+            box = this._compositionBox = document.createElement('div');
+            box.setAttribute('aria-hidden', 'true');
+            box.style.cssText = 'position: fixed; z-index: 2147483647; pointer-events: none; box-sizing: border-box; ' +
+                'padding: 0 4px; border-radius: 3px; white-space: pre; overflow: hidden; text-decoration: underline; ' +
+                'font-family: sans-serif; background-color: #fff; color: #000; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);';
+            document.body.appendChild(box);
+        }
+        box.textContent = this.compositionString;
+        const rect = this.element.getBoundingClientRect();
+        const scale = rect.width / (this.element.offsetWidth || rect.width || 1) || 1;
+        const px = (value: string): number => (parseFloat(value) || 0) * scale;
+        const own = this.element.style;
+        const line = px(own.lineHeight) || COMPOSITION_LINE_PX;
+        const font = Math.min(Math.max(line * 2 / 3, COMPOSITION_FONT_PX[0]), COMPOSITION_FONT_PX[1]);
+        box.style.maxWidth = `${rect.width}px`;
+        box.style.lineHeight = `${font * 1.4}px`;
+        box.style.fontSize = `${font}px`;
+        // Many programs tell their caret one key late, terminals and GTK's among them: a letter's
+        // width past it, the box covers none of the text before it. All of it stays on the stream.
+        const gap = this._serverCaret ? line * 0.45 : 0;
+        const left = Math.min(rect.left + px(own.paddingLeft) + gap, rect.right - box.offsetWidth);
+        const top = Math.min(rect.top + px(own.paddingTop) + (line - box.offsetHeight) / 2, rect.bottom - box.offsetHeight);
+        box.style.left = `${Math.max(left, rect.left)}px`;
+        box.style.top = `${Math.max(top, rect.top)}px`;
+    }
+
+    /** Sends a composition's commit, hiding what was composed. */
+    _commitComposition(text: string): void {
+        this._showComposition("");
+        this._streamTextDiff("", text, true);
     }
 
     /**
@@ -3408,7 +3521,7 @@ export class Input {
     _compositionStart(event: CompositionEvent): void {
         if (!this._guac_markEvent(event)) return;
         this.isComposing = true;
-        this.compositionString = "";
+        this._showComposition("");
         this._lastTextInputCommit = null;
         this._pendingChord = null;
         if (this._optionHeldAsAlt() || (this._suppressDeadCompositionArmedAt > 0 &&
@@ -3429,7 +3542,7 @@ export class Input {
      * dropped. Sent as a self-contained press and release sequence: the
      * chord's modifier keydowns were swallowed by the composition guard, so
      * nothing is held server-side, and a modifier held across the commit
-     * would turn the preedit clear into Ctrl+BackSpace.
+     * would turn its letters into shortcuts.
      */
     _flushPendingChord(): void {
         const chord = this._pendingChord;
@@ -3448,17 +3561,17 @@ export class Input {
         for (const m of mods.reverse()) this.send("ku," + m);
     }
 
-    /** Composition update: streams the preedit diff. */
+    /** Composition update: shows the preedit. */
     _compositionUpdate(event: CompositionEvent): void {
         if (!this._guac_markEvent(event)) return;
         if (!this.isComposing) return;
         if (this._suppressDeadComposition) return;
-        this._updateCompositionText(event.data);
+        this._showComposition(event.data);
     }
 
     /**
      * Composition end. An empty-data end means the commit rides the following
-     * textInput, so it only clears the preedit; a non-empty end is the commit,
+     * textInput, so it only hides the preedit; a non-empty end is the commit,
      * except the one Blink chains after its own textInput. On Linux the input
      * methods deliver the syllable on the textInput after the end, so the end
      * is clear-only wherever the engine has that event.
@@ -3470,7 +3583,7 @@ export class Input {
             this._suppressDeadComposition = false;
             this._suppressDeadCompositionArmedAt = 0;
             this.isComposing = false;
-            this.compositionString = "";
+            this._showComposition("");
             this._clearCompositionHostSoon();
             return;
         }
@@ -3481,15 +3594,13 @@ export class Input {
         const echoMatches = echo !== null && echo.data === event.data &&
             (performance.now() - echo.at) < 400;
         if ((browser.isLinux() && browser.hasTextInput()) || !event.data || echoMatches) {
-            this._updateCompositionText("");
+            this._showComposition("");
             this.isComposing = false;
-            this.compositionString = "";
             this._clearCompositionHostSoon();
             return;
         }
-        this._updateCompositionText(event.data);
+        this._commitComposition(event.data);
         this.isComposing = false;
-        this.compositionString = "";
         this._clearCompositionHostSoon();
     }
 
@@ -3576,14 +3687,10 @@ export class Input {
     /**
      * Types a textInput commit, unless it is the echo of a chord the keydown
      * path already sent (`_chordEchoPending`), and stamps it so the
-     * compositionend Blink chains after it only clears the preedit. Only an
+     * compositionend Blink chains after it only hides the preedit. Only an
      * IME commit reaches this: plain keydowns are stopped before the browser
      * action, and Blink can deliver a commit as textInput with an empty
-     * compositionend. The preedit still on the server is erased first, the
-     * commit landing where it stood: WebKit commits a dead key's letter with
-     * no update before it, so erasing after would take the letter and leave
-     * the accent. A commit the composition's last update already streamed is
-     * the preedit as it stands, and is left there rather than typed twice.
+     * compositionend.
      */
     _handleTextInput(event: InputEvent): void {
         if (!event.data) return;
@@ -3592,13 +3699,8 @@ export class Input {
             return;
         }
         if (this._chordEchoPending()) return;
-        if (this.isComposing && this.compositionString === event.data) {
-            // Blink's last update carried the commit, so the server holds it already.
-            this.compositionString = "";
-        } else {
-            if (this.isComposing) this._updateCompositionText("");
-            this._typeText(event.data);
-        }
+        this._showComposition("");
+        this._typeText(event.data);
         this._lastTextInputCommit = { data: event.data, at: performance.now() };
         this._clearCompositionHostSoon();
     }
@@ -3920,12 +4022,10 @@ export class Input {
                 this._sendKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
             }
         }
-        if (down && event.target === this.element && document.activeElement !== this.element) {
-            this._focusCompositionHost();
-        }
-        if (down && event.button === 0 && event.target === this.element && !this._isStreamLocked() &&
-            !this._serverCaret) {
-            this._anchorComposition(event.clientX, event.clientY);
+        if (down && event.target === this.element) this._renewCompositionHost();
+        if (down && event.button === 0 && event.target === this.element && !this._isStreamLocked()) {
+            this._caretClick = { x: event.clientX, y: event.clientY, lines: this._caretLines, held: null };
+            if (!this._serverCaret) this._anchorComposition(event.clientX, event.clientY);
         }
         var mtype: 'm' | 'm2' = "m";
         let relX = 0;
@@ -5331,7 +5431,7 @@ export class Input {
 
     /**
      * Ends a composition under way in the overlay as a cancel: the preedit
-     * streamed so far is erased and the state lowered. A field made read-only
+     * shown so far is hidden and the state lowered. A field made read-only
      * mid-composition may never be sent its `compositionend`, and the keys
      * after it would then be taken for the input method's and dropped. An end
      * that does arrive finds nothing composing and does nothing. A composition
@@ -5339,9 +5439,8 @@ export class Input {
      */
     _abandonOverlayComposition(): void {
         if (!this.isComposing || this._assistComposing) return;
-        this._updateCompositionText("");
+        this._showComposition("");
         this.isComposing = false;
-        this.compositionString = "";
         this._pendingChord = null;
         this._clearCompositionHostSoon();
     }
@@ -6853,6 +6952,7 @@ export class Input {
         this.listeners_context.push(addListener(window, 'keydown', this._handleKeyDown, this, true));
         this.listeners_context.push(addListener(window, 'keyup', this._handleKeyUp, this, true));
         this.listeners_context.push(addListener(window, 'blur', this.releaseInput, this));
+        this.listeners_context.push(addListener(window, 'focus', this._renewCompositionHost, this));
         this.listeners_context.push(addListener(document, 'visibilitychange', this._onVisibilityChange, this));
         this.listeners_context.push(addListener(window, 'pagehide', this.releaseInput, this));
         // A frozen background tab stops the heartbeat, so keys are released first.
@@ -6962,6 +7062,7 @@ export class Input {
         this.listeners_context = [];
         this.element.style.cursor = 'auto';
         this.cursorDiv.style.display = 'none';
+        this._showComposition("");
         this.send("kr");
         this.resetKeyboard();
         this._activeTouches.clear();

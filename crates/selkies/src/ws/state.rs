@@ -151,6 +151,15 @@ impl Seeds {
     }
 }
 
+/// A size asked for and what the compositor made of it at `scale`, so that the same request again
+/// is known for one already carried out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fitted {
+    pub asked: (i32, i32),
+    pub became: (i32, i32),
+    pub scale: f64,
+}
+
 /// One display's entry: what it streams with and how its page sized it. The link state lives
 /// beside it in `Registry::links`.
 #[derive(Clone, Debug)]
@@ -164,6 +173,8 @@ pub struct DisplayState {
     /// The size the last layout pass laid out, as the compositor realized it: a realized read
     /// leaves a request that came after the pass to the pass that lays it out.
     pub laid_out: Option<(i32, i32)>,
+    /// The last size the compositor made another of.
+    pub fitted: Option<Fitted>,
     /// The display's encoder, one under the one-reference cap (`capture_settings`), keeps its own
     /// reference depth because two pages or more streamed the display, or its owner's paced
     /// path was left frames (`deepen_references`).
@@ -224,6 +235,7 @@ impl DisplayState {
             width: 0,
             height: 0,
             laid_out: None,
+            fitted: None,
             deepened: false,
             deepened_for_path: None,
             paced_depth_hold_s: crate::ws::server::PACED_DEPTH_HOLD_S,

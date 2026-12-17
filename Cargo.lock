@@ -2824,7 +2824,7 @@ checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
 
 [[package]]
 name = "pcmflux"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "bytemuck",
  "libc",
@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "pelorus"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "log",
  "serde",
@@ -2884,7 +2884,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pixelflux"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
@@ -4078,7 +4078,7 @@ checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "selkies"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -4139,7 +4139,7 @@ dependencies = [
 
 [[package]]
 name = "selkies-desktop"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "futures-core",
  "image",
@@ -4161,7 +4161,7 @@ dependencies = [
 
 [[package]]
 name = "selkies-draw"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "cosmic-text",
  "image",
@@ -4181,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "selkies-rtc"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -4221,7 +4221,7 @@ dependencies = [
 
 [[package]]
 name = "selkies-suites"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "bytes",
  "futures",
@@ -4248,7 +4248,7 @@ dependencies = [
 
 [[package]]
 name = "selkies-turn-rest"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "selkies-wm"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "libc",
  "log",
@@ -5982,7 +5982,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "2.3.0+hdw4s1"
 dependencies = [
  "base64 0.23.1",
  "libc",

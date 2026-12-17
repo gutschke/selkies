@@ -794,6 +794,9 @@ impl Dispatcher {
             return;
         }
         let text = std::mem::take(buffer);
+        if self.mutter_type_text(&text).await {
+            return;
+        }
         match self.wl_type_text(&text).await {
             Ok(()) => return,
             Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
@@ -1281,13 +1284,16 @@ impl Dispatcher {
     /// and degrading rung by rung. Wayland is subprocess-free: the keysym becomes text and goes
     /// through the in-process virtual-keyboard client, then the clipboard paste. X11 falls to
     /// an xdotool key, then an xdotool type of the plain character.
-    async fn type_keysym_fallback(self: &Arc<Self>, keysym: u32, down: bool) {
+    pub(crate) async fn type_keysym_fallback(self: &Arc<Self>, keysym: u32, down: bool) {
         if self.cfg.is_wayland {
             if !down {
                 return;
             }
             if let Some(ch) = keysym_to_character(keysym) {
                 let text = ch.to_string();
+                if self.mutter_type_text(&text).await {
+                    return;
+                }
                 if let Err(e) = self.wl_type_text(&text).await
                     && !self.inject_text_via_clipboard(&text).await
                 {
@@ -1604,6 +1610,33 @@ impl Dispatcher {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// Type `text` into a directly driven Mutter; false, with nothing done, under any other
+    /// compositor. It goes on the keys of Mutter's active layout where that has them all, else as
+    /// text through the desktop's IBus; where what has the focus takes none, the characters the
+    /// layout lacks are left out. It is never pasted: the paste chord inserts the last selected
+    /// text in a terminal, its newline too, which runs as a command whatever was selected.
+    async fn mutter_type_text(&self, text: &str) -> bool {
+        let Some(seat) = self.seat.clone().filter(|s| s.drives_mutter()) else {
+            return false;
+        };
+        let total = text.chars().count();
+        let keysyms = text_to_layout_keysyms(text);
+        let unnamed = total - keysyms.len().min(total);
+        let typed = tokio::task::spawn_blocking(move || seat.type_keysyms_mutter(keysyms))
+            .await
+            .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())));
+        match typed {
+            Ok(lacking) if lacking + unnamed == 0 => {}
+            Ok(lacking) => {
+                warn!(target: "input", "{} of {total} typed characters left out: the desktop's keyboard layout has no key for them, and no text could be handed over through IBus. A layout that has them can be added in the desktop's keyboard settings.", lacking + unnamed)
+            }
+            Err(e) => {
+                warn!(target: "input", "{total} typed characters left out: {e}")
+            }
+        }
+        true
     }
 
     /// The keysyms the fake-input rung types `text` as, or None where it leaves the batch to the

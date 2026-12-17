@@ -166,6 +166,9 @@ pub struct StreamConfig {
     /// Ask for `expect` exactly, renegotiating when it changes: a virtual monitor takes its
     /// size from the format its stream is consumed at.
     pub exact_size: bool,
+    /// The scale a directly driven Mutter is to give the virtual monitor (`scale_tag`); None
+    /// where the monitor's owner sets it.
+    pub scale: Option<f32>,
     /// The consumer paints the cursor of the stream's metas into the frames itself
     /// (`host::HostCursor`), so the sprites go there instead of to the cursor callback, and
     /// the pointer is not reported (`HOST_POINTER`) any more than where the host paints it.
@@ -353,11 +356,46 @@ fn enum_format_pod(spa_format: u32, modifiers: Option<&[u64]>, cfg: &StreamConfi
             }
         });
         prop(p, SPA_FORMAT_VIDEO_FRAMERATE, |v| pod_frac(v, 0, 1));
-        let fps = (cfg.fps_milli.max(1000), 1000);
+        let fps = (asked_milli(cfg), 1000);
         prop(p, SPA_FORMAT_VIDEO_MAX_FRAMERATE, |v| {
             pod_choice_frac(v, SPA_CHOICE_RANGE, &[fps, (1, 1), fps])
         });
     })
+}
+
+/// The rate asked for, in millihertz. Mutter holds on to a monitor's configuration, its scale
+/// with it, while the mode it names is there, and tells modes of one size apart by their rates,
+/// to 0.001 Hz. A rate a hair lower for each scale above 1 makes a mode of every scale, so one
+/// that changes alone takes hold too.
+fn asked_milli(cfg: &StreamConfig) -> u32 {
+    let hair = cfg
+        .scale
+        .map_or(0, |s| ((s - 1.0) * 24.0).round().max(0.0) as u32);
+    cfg.fps_milli.saturating_sub(hair).max(1000)
+}
+
+/// The tag Mutter (50 and later) takes a virtual monitor's scale from when it next makes the
+/// monitor a mode. PipeWire passes a changed tag on ahead of the formats sent with it.
+fn scale_tag(scale: f32) -> Vec<u8> {
+    object(SPA_TYPE_OBJECT_PARAM_TAG, SPA_PARAM_TAG, |p| {
+        prop(p, SPA_PARAM_TAG_DIRECTION, |v| {
+            pod_id(v, PW_DIRECTION_INPUT as u32)
+        });
+        prop_flags(p, SPA_PARAM_TAG_INFO, SPA_POD_PROP_FLAG_HINT_DICT, |v| {
+            let mut items = Vec::new();
+            pod_int(&mut items, 1);
+            pod_string(&mut items, "org.gnome.preferred-scale");
+            pod_string(&mut items, &scale.to_string());
+            pod_prim(v, SPA_TYPE_STRUCT, &items);
+        });
+    })
+}
+
+/// What a stream offers for `cfg`: its formats, and the scale where it sets one.
+fn offer_pods(cfg: &StreamConfig) -> Vec<Vec<u8>> {
+    let mut pods = enum_format_pods(cfg);
+    pods.extend(cfg.scale.map(scale_tag));
+    pods
 }
 
 /// The `EnumFormat` list for `cfg`: modifier-bearing entries for every importable fourcc when
@@ -1026,7 +1064,7 @@ impl PwStream {
         cfg: StreamConfig,
     ) -> Result<Self, String> {
         let api = core.api;
-        let pods = enum_format_pods(&cfg);
+        let pods = offer_pods(&cfg);
         // A new stream's metas describe the cursor afresh.
         sink.update_cursor(|c| {
             c.draw = cfg.draw_cursor;
@@ -1142,7 +1180,7 @@ impl PwStream {
             if !renegotiate {
                 return;
             }
-            enum_format_pods(&cur)
+            offer_pods(&cur)
         };
         self.core.locked(|| unsafe {
             let mut ptrs: Vec<*const c_void> =
@@ -1389,6 +1427,75 @@ mod tests {
         assert!(seen.first(StampRefusal::Stale));
     }
 
+    /// The tag as Mutter reads it: a dictionary of strings, the number as C writes it.
+    #[test]
+    fn a_scale_goes_out_as_a_tag_after_the_formats() {
+        assert_eq!(offer_pods(&cfg(false)).len(), SHM_FORMATS.len());
+        let pods = offer_pods(&StreamConfig {
+            scale: Some(1.25),
+            ..cfg(false)
+        });
+        assert_eq!(pods.len(), SHM_FORMATS.len() + 1);
+        let (ty, id, props) = object_props(pods.last().unwrap()).unwrap();
+        assert_eq!((ty, id), (SPA_TYPE_OBJECT_PARAM_TAG, SPA_PARAM_TAG));
+        let direction = find_prop(&props, SPA_PARAM_TAG_DIRECTION).unwrap();
+        assert_eq!(direction.as_u32(), Some(0));
+        let info = find_prop(&props, SPA_PARAM_TAG_INFO).unwrap();
+        assert_eq!(info.ty, SPA_TYPE_STRUCT);
+        let mut want = Vec::new();
+        for (ty, payload) in [
+            (SPA_TYPE_INT, &1i32.to_ne_bytes()[..]),
+            (SPA_TYPE_STRING, b"org.gnome.preferred-scale\0"),
+            (SPA_TYPE_STRING, b"1.25\0"),
+        ] {
+            want.extend((payload.len() as u32).to_ne_bytes());
+            want.extend(ty.to_ne_bytes());
+            want.extend(payload);
+            want.resize(want.len().next_multiple_of(8), 0);
+        }
+        assert_eq!(info.payload, want);
+    }
+
+    /// Mutter would keep the old scale for a mode it takes for the same one, so no two scales
+    /// may ask for rates within its 0.001 Hz, and none for more than the capture's.
+    #[test]
+    fn a_new_scale_alone_is_a_new_mode() {
+        let at = |scale| StreamConfig {
+            scale,
+            exact_size: true,
+            ..cfg(false)
+        };
+        let (one, two) = (at(Some(1.0)), at(Some(2.0)));
+        assert!(renegotiates(&one, &two, true));
+        assert!(!renegotiates(&two, &two.clone(), true));
+        assert_eq!(asked_milli(&one), one.fps_milli);
+        assert_eq!(asked_milli(&at(None)), one.fps_milli);
+        let scales = [
+            1.0,
+            1.25,
+            4.0 / 3.0,
+            1.5,
+            5.0 / 3.0,
+            1.75,
+            2.0,
+            2.25,
+            7.0 / 3.0,
+            2.5,
+            8.0 / 3.0,
+            2.75,
+            3.0,
+            3.25,
+            10.0 / 3.0,
+            3.5,
+            11.0 / 3.0,
+            3.75,
+            4.0f32,
+        ];
+        let asked: Vec<u32> = scales.iter().map(|s| asked_milli(&at(Some(*s)))).collect();
+        assert!(asked.windows(2).all(|w| w[0] >= w[1] + 2), "{asked:?}");
+        assert!(asked[18] > one.fps_milli - 100);
+    }
+
     #[test]
     fn exact_size_renegotiates_on_a_size_change() {
         let cur = StreamConfig {
@@ -1425,6 +1532,7 @@ mod tests {
                 size: (1920, 1080),
                 logical: (1920, 1080),
             },
+            scale: None,
             exact_size: false,
             draw_cursor: false,
         }

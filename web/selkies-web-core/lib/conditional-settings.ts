@@ -287,6 +287,23 @@ export function clipboardDirectionOpen(serverSettings: Record<string, ServerSett
 }
 
 /**
+ * Whether the server takes a capture device of this page, so that the browser
+ * may be asked for it: not one locked off (`microphone_enabled`,
+ * `webcam_enabled`), nor a microphone without audio. One that is off but not
+ * locked is the user's to switch on. Nothing is asked for before the settings
+ * say so, since the browser's prompt cannot be taken back.
+ * @param serverSettings The `server_settings` payload, null before one came.
+ * @param device
+ * @returns
+ */
+export function captureAllowed(serverSettings: Record<string, ServerSettingEntry> | null, device: 'microphone' | 'webcam'): boolean {
+    if (!serverSettings) return false;
+    if (device === 'microphone' && serverSettings.audio_enabled?.value === false) return false;
+    const enabled = serverSettings[`${device}_enabled`];
+    return !(enabled?.value === false && enabled.locked);
+}
+
+/**
  * Whether a setting is explicitly pinned, so a dependency change must not
  * re-derive it: the client stored a choice, or the operator overrode or
  * locked it.

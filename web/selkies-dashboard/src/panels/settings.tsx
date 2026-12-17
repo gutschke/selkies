@@ -161,7 +161,11 @@ export function AudioQualitySettings() {
   );
 }
 
-/** The audio device pickers; mounting asks for the devices. */
+/**
+ * The audio device pickers; mounting asks for the devices. No microphone is
+ * offered where the server takes none, and the output is then picked in the
+ * browser's own list where it has one.
+ */
 export function AudioDeviceSettings() {
   const s = useSettings();
   const { ensureAudioDevices } = s;
@@ -172,17 +176,26 @@ export function AudioDeviceSettings() {
     if (!options.some((option) => option.value === selected)) options.unshift({ value: selected, label: t('audio.defaultDevice') });
     return options;
   };
+  const outputOptions = deviceOptions(s.audioOutputDevices, s.selectedOutputDeviceId);
   return (
     <>
       {s.audioDeviceError && <p className="text-xs text-destructive">{s.audioDeviceError}</p>}
-      <Field htmlFor="audioInputSelect" label={tl('sections.audio.inputLabel')}>
-        <NativeSelect id="audioInputSelect" value={s.selectedInputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
-          onValueChange={(id) => s.selectAudioDevice("input", id)} options={deviceOptions(s.audioInputDevices, s.selectedInputDeviceId)} />
-      </Field>
+      {s.show.audioInput && (
+        <Field htmlFor="audioInputSelect" label={tl('sections.audio.inputLabel')}>
+          <NativeSelect id="audioInputSelect" value={s.selectedInputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
+            onValueChange={(id) => s.selectAudioDevice("input", id)} options={deviceOptions(s.audioInputDevices, s.selectedInputDeviceId)} />
+        </Field>
+      )}
       {s.isOutputSelectionSupported ? (
         <Field htmlFor="audioOutputSelect" label={tl('sections.audio.outputLabel')}>
-          <NativeSelect id="audioOutputSelect" value={s.selectedOutputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
-            onValueChange={(id) => s.selectAudioDevice("output", id)} options={deviceOptions(s.audioOutputDevices, s.selectedOutputDeviceId)} />
+          {s.chooseAudioOutput ? (
+            <ActionButton id="audioOutputSelect" onClick={() => void s.chooseAudioOutput?.()}>
+              <Clip>{outputOptions.find((option) => option.value === s.selectedOutputDeviceId)?.label}</Clip>
+            </ActionButton>
+          ) : (
+            <NativeSelect id="audioOutputSelect" value={s.selectedOutputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
+              onValueChange={(id) => s.selectAudioDevice("output", id)} options={outputOptions} />
+          )}
         </Field>
       ) : (!s.isLoadingAudioDevices && !s.audioDeviceError && (
         <p className="text-xs text-muted-foreground">{t('sections.audio.outputNotSupported')}</p>

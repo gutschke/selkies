@@ -1572,6 +1572,11 @@ impl PyScreenCapture {
             .map_err(PyErr::from)
     }
 
+    /// Let the session of a directly driven Mutter carry the clipboard from now on.
+    fn allow_app_clipboard(&self) {
+        self.0.allow_app_clipboard();
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     fn clipboard_types_app(&self, py: Python<'_>, display: String) -> PyResult<Vec<String>> {
         let c = self.0.clone();

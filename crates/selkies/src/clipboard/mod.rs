@@ -18,8 +18,9 @@
 //! - Wayland: the capture compositor's own selection through pixelflux's clipboard sink
 //!   (every copy delivered with its flavors, no polling) and `set_clipboard`; under a nested
 //!   session compositor the apps' copies land on that compositor's selection instead, watched
-//!   and read through pixelflux's data-control client ([`CompositorClipboard`]), polled on a
-//!   two-second cadence while no watch can be armed. A rootful Xwayland on the capture
+//!   and read through pixelflux's data-control client, or the session of a directly driven
+//!   Mutter, which has none ([`CompositorClipboard`]), polled on a two-second cadence while no
+//!   watch can be armed. A rootful Xwayland on the capture
 //!   compositor bridges no selection of its own, so its X11 desktop's copies are watched with
 //!   the XFixes monitor on that display as well. The path is subprocess-free: nothing here
 //!   forks `wl-copy`, `wtype`, or their like.
@@ -52,7 +53,8 @@
 //! Outbound, a copy is announced to every connected controller and collaborator, never a
 //! viewer, in frames sized for latency rather than capacity ([`outbound::CHUNK_SIZE`]) through
 //! the host's bulk gauge; a newer copy supersedes one still crossing the link, which then gets
-//! no further chunks. A client's fetch (`cr`) is answered to that client alone behind a
+//! no further chunks, and a program that keeps copying is held to two copies a second
+//! ([`monitor`]). A client's fetch (`cr`) is answered to that client alone behind a
 //! `clipboard_reply` tag and is neither superseded nor supersedes. Inbound, a multipart
 //! transfer is bounded in declared and accumulated size ([`verbs::MULTIPART_MAX_BYTES`]).
 //!
@@ -138,7 +140,8 @@ pub const PASTE_CHORDS: [(u32, [u32; 2]); 3] = [
 /// Backoff after a failed XFixes monitor build, so pollers do not hammer a dead display.
 const X11_MONITOR_RETRY: Duration = Duration::from_secs(10);
 
-/// Whether a hint target's value marks its copy secret.
+/// Whether a hint target's value marks its copy secret. One that was offered and reads as nothing
+/// does: GTK 4 offers the name as the program spelled it, and then finds only lower case.
 pub fn secret_hint(value: &[u8]) -> bool {
     let trimmed: &[u8] = {
         let is_pad = |b: &u8| matches!(*b, 0 | b' ' | b'\t' | b'\r' | b'\n');
@@ -149,7 +152,7 @@ pub fn secret_hint(value: &[u8]) -> bool {
             .map_or(start, |i| i + 1);
         &value[start..end]
     };
-    trimmed == b"secret"
+    trimmed.is_empty() || trimmed == b"secret"
 }
 
 /// Text with LF line ends and no trailing line end: the form two clipboards holding the same
@@ -349,6 +352,9 @@ pub trait CompositorClipboard: Send + Sync + 'static {
     ) -> Result<(), String>;
     /// Offer `entries` on the capture compositor's selection.
     fn set_clipboard(&self, entries: Vec<Entry>) -> Result<(), String>;
+    /// Let a directly driven Mutter's session carry the clipboard, which it does not until told:
+    /// called only where the policy lets the clipboard move at all.
+    fn allow_app_clipboard(&self);
     /// Mimes the app compositor's current selection offers, none for nothing copied.
     fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, String>;
     /// The app compositor selection's payload for `mime`, None when it offers no such target.
@@ -380,6 +386,10 @@ impl CompositorClipboard for pixelflux::ScreenCapture {
 
     fn set_clipboard(&self, entries: Vec<Entry>) -> Result<(), String> {
         pixelflux::ScreenCapture::set_clipboard(self, entries).map_err(|e| e.to_string())
+    }
+
+    fn allow_app_clipboard(&self) {
+        pixelflux::ScreenCapture::allow_app_clipboard(self);
     }
 
     fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, String> {
@@ -432,6 +442,8 @@ struct State {
     /// Bytes this server last wrote to the session clipboard, pending the one
     /// selection-change edge that write raises; spent there.
     self_write: Option<Bytes>,
+    /// How many times this server wrote the session clipboard.
+    writes: u64,
     /// The PNG still being made for a client's image, which a paste waits for; set once done.
     png_beside: Option<watch::Receiver<bool>>,
     /// The capture compositor's last delivered selection, for on-demand reads: the compositor
@@ -499,6 +511,11 @@ impl Clipboard {
         compositor: Option<Arc<dyn CompositorClipboard>>,
         policy: Policy,
     ) -> Arc<Clipboard> {
+        if (policy.inbound() || policy.outbound())
+            && let Some(comp) = &compositor
+        {
+            comp.allow_app_clipboard();
+        }
         Arc::new(Clipboard {
             host,
             session,
@@ -548,6 +565,11 @@ impl Clipboard {
     /// The baseline, as the monitor and the request paths compare against it.
     fn baseline(&self) -> Option<Bytes> {
         self.state.lock().last_bytes.clone()
+    }
+
+    /// How many times this server wrote the session clipboard.
+    fn client_writes(&self) -> u64 {
+        self.state.lock().writes
     }
 
     /// Set the change baseline to a payload the session now holds.
@@ -630,8 +652,10 @@ impl Clipboard {
             let has = |m: &str| types.iter().any(|t| t == m);
             if let Some(hint) = SECRET_HINTS.iter().find(|h| has(h))
                 && comp
-                    .clipboard_read_app(display, hint)?
-                    .is_some_and(|v| secret_hint(&v))
+                    .clipboard_read_app(display, hint)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|v| secret_hint(&v))
             {
                 let Some(source) = APP_TEXT_MIMES.iter().find(|m| has(m)) else {
                     return Ok(Some(Payload::concealed("")));
@@ -907,6 +931,7 @@ impl Clipboard {
             st.last_bytes = Some(reads_back.bytes.clone());
             st.last_mime = Some(reads_back.mime.clone());
             st.self_write = Some(reads_back.bytes);
+            st.writes += 1;
             if !from_png {
                 st.png_beside = None;
             }

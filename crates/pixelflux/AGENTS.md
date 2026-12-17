@@ -92,10 +92,13 @@ rate are separate goals rather than two ends of one dial: neither is spent to bu
 capability or falls back to an older implementation to make itself simpler; where one seems to be in the way, say
 what it is rather than removing it. Note that compatibility should be ensured for GIL-enabled CPython 3.9 to 3.15 or even higher, and CUDA/NVENC 11
 to 13 or higher. Protocol clients form fallback ladders that bind the newest architecture first (ext- before
-zwlr-data-control in dcclient) and exist to keep selkies' Wayland path subprocess-free — they replace wtype/wl-copy
+zwlr-data-control in dcclient, Mutter's RemoteDesktop session in mutterclip where it is driven directly) and exist to keep selkies' Wayland path subprocess-free — they replace wtype/wl-copy
 style forks, so extend them in-process rather than shelling out. A nested KWin session forwards no delta from its host
 seat, so relative pointer motion reaches it through `org_kde_kwin_fake_input` on the app compositor socket
-(`wayland/ficlient.rs`); wlroots sessions take the seat's `zwp_relative_pointer_v1` as before. Update the translations as well (and write/update additional entries if necessary) as necessary.
+(`wayland/ficlient.rs`); wlroots sessions take the seat's `zwp_relative_pointer_v1` as before. Mutter lends neither
+a keymap nor a text protocol, and a paste in place of typing can insert what somebody selected, so text for it is typed
+on the keys of its active layout (`wayland/eiclient.rs`) or, where those lack a character, committed through the
+desktop's IBus as its emoji picker would (`wayland/ibuscommit.rs`), and left out where neither can carry it. Update the translations as well (and write/update additional entries if necessary) as necessary.
 A defect that predates the change you are making is still in scope: finding it does not make it someone else's,
 and "pre-existing" is not a reason to leave it. Fix it, or say precisely what is broken, what you ruled out, and
 what you would do next. The same applies to a failure you cannot reproduce yet -- narrow it until it is either
@@ -418,7 +421,8 @@ the portal's own `Notify*` methods by keysym last. That order is measured rather
 socket write to the compositor runs about 4 us, a uinput write reaching its evdev node about 12 us,
 and a `Notify*` D-Bus call about 2 ms. A successful `ConnectToEIS` makes the session refuse `Notify*`, so
 libei is committed to only once its handshake binds a device, and the compositor's own keymap
-(delivered over EIS, read-only) resolves each key's base keysym with a raw-keycode fallback. A portal
+(delivered over EIS, read-only) resolves each key's base keysym with a raw-keycode fallback. On a directly
+driven Mutter an absolute motion off a left or top edge follows one-pixel steps that clear GNOME's hot corner. A portal
 that refuses those devices is asked again for capture alone. The Plasma 6.6 session the sandbox can run (`kwin_wayland --virtual` with
 `xdg-desktop-portal-kde` on a private bus, as selkies' `test_wayland_host_portal` brings it up) is the real
 non-wlroots target for the portal rung: KWin runs there with `KWIN_WAYLAND_NO_PERMISSION_CHECKS`, as the

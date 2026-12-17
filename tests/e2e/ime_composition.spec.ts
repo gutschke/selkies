@@ -18,9 +18,11 @@
 //   commit. The end must see the stamp and clear the preedit instead of
 //   typing the text a second time.
 //
-// Each preedit stage goes out as it is typed, and a commit of several CJK
-// characters goes as one text commit, which the server binds in one keymap
-// change; a commit the last update already streamed goes out once.
+// The preedit is shown in a box on the page and none of it goes out: no letter
+// and no BackSpace, which a remote program that completes inline or acts on
+// each key would not take back. Only the commit is sent, once, one of several
+// CJK characters as one text commit, which the server binds in one keymap
+// change.
 //
 // A dashboard soft modifier is then held over the two soft-keyboard
 // anatomies: Android Chromium reports a tap as keyCode 229 with no key or code
@@ -77,11 +79,12 @@ const groups = (template: readonly (readonly [string, string])[], syllables: rea
 const IBUS_GROUPS = groups(IBUS_SYLLABLE, [['ㅎ', '한'], ['ㄱ', '글'], ['ㅇ', '안'], ['ㄴ', '녕']]);
 const CDP_GROUPS = groups(CDP_SYLLABLE, [['ㅎ', '한'], ['ㄱ', '글']]);
 const IBUS_EXPECT = '한글안녕';
-const IBUS_PROBES = ['한', '한글', '한글안', '한글안녕'];
+const IBUS_PROBES = ['', '한', '한글', '한글안'];
 const IBUS_PROBE_IDX = 1;
 const CDP_EXPECT = '한글';
 
 const WIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const CROS_UA = 'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const MAC_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const SOFT_CHORD_EXPECT = ['kd,65507', 'kd,99', 'ku,99', 'ku,65507'];
@@ -175,7 +178,7 @@ async function runBranch(res: Checks, url: string, tag: string, platform: string
                 await sleep(400);
                 const gotMid = await js(page, 'window.__mid');
                 midOk = same(gotMid, replay.mid);
-                res.check(`${tag}: preedit text rolls forward mid-syllable`, midOk, `mid=${r(gotMid)} expect=${r(replay.mid)}`);
+                res.check(`${tag}: mid-syllable only the syllables before it are sent`, midOk, `mid=${r(gotMid)} expect=${r(replay.mid)}`);
             } else {
                 await call(page, '__replay', replay.groups);
                 await sleep(400);
@@ -187,11 +190,13 @@ async function runBranch(res: Checks, url: string, tag: string, platform: string
         }
         await js(page, 'window.__sent = []');
         await js(page, "window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', '한');");
-        const during = await js(page, 'window.__decodeWire()');
+        const box = "(window.__input._compositionBox ? window.__input._compositionBox.textContent : null)";
+        const during = [await js(page, box), await js(page, 'window.__sent.length')];
         await js(page, "window.__dispatch('compositionend', '')");
-        const shown = during === '한';
+        const after = [await js(page, box), await js(page, 'window.__sent.length')];
+        const shown = same([during, after], [['한', 0], [null, 0]]);
         ok = ok && shown;
-        res.check(`${tag}: a preedit stage shows as it is typed`, shown, `during=${r(during)}`);
+        res.check(`${tag}: a preedit stage shows on the page alone, and a cancel leaves nothing`, shown, `during=${r(during)} after=${r(after)}`);
         await js(page, 'window.__sent = []');
         // The commit rides the end, or the textInput after a clear-only end where the engine commits there.
         await js(page, `(() => {
@@ -217,9 +222,9 @@ async function runBranch(res: Checks, url: string, tag: string, platform: string
         await sleep(350);
         const sent = strings(await js(page, 'window.__sent'));
         const once = same(sent.filter((m) => m.startsWith('co,')), ['co,end,你好'])
-            && sent.filter((m) => m === 'kd,65288').length === 5 && (await js(page, 'window.__decodeWire()')) === '你好';
+            && !sent.some((m) => m.startsWith('kd,')) && (await js(page, 'window.__decodeWire()')) === '你好';
         ok = ok && once;
-        res.check(`${tag}: a commit the last update streamed is not typed again`, once, `sent=${r(sent.filter((m) => !m.startsWith('ku,')))}`);
+        res.check(`${tag}: a commit the last update showed is sent once, with no key for the preedit`, once, `sent=${r(sent.filter((m) => !m.startsWith('ku,')))}`);
         return ok;
     } finally {
         await browser.close();
@@ -302,10 +307,86 @@ async function runAnchor(res: Checks, url: string): Promise<void> {
             const caret = await caretAt(x, y);
             res.check(`a composition after a click at (${x}, ${y}) starts its caret there`,
                       caret !== null && Math.abs(caret[0] - x) <= 2 && caret[1] <= y && y <= caret[2], `caret=${r(caret)}`);
+            const box = await js(page, `(() => {
+                const b = window.__input._compositionBox;
+                const q = b && b.getBoundingClientRect();
+                return q ? [b.textContent, q.left <= ${x} && ${x} <= q.right, q.top <= ${y} && ${y} <= q.bottom] : null;
+            })()`);
+            res.check(`and its text shows in a box there (${x}, ${y})`, same(box, ['漢字', true, true]), `box=${r(box)}`);
             await cdp.send('Input.insertText', { text: '' });
             await js(page, "document.getElementById('overlayInput').value = ''");
             await cdp.detach();
         }
+        // The carets a session tells around a click, on a stream shown 1:1. Firefox tells the field left once more.
+        await js(page, "window.__input._streamBox = () => ({ left: 0, top: 0, width: 1280, height: 720, scaleX: 1, scaleY: 1 })");
+        const boxAfter = async (carets: readonly string[], click: readonly [number, number], key: boolean, then: readonly string[]): Promise<unknown> => {
+            for (const caret of carets) await call(page, '__caret', caret);
+            await page.mouse.click(click[0], click[1]);
+            if (key) await js(page, "window.__input._sendMomentaryKey(0x61)");
+            for (const caret of then) await call(page, '__caret', caret);
+            await js(page, "window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', 'fir')");
+            const at = await js(page, `(() => {
+                const q = window.__input._compositionBox.getBoundingClientRect();
+                return [Math.round(q.left), Math.round(q.top + q.height / 2)];
+            })()`);
+            await js(page, "window.__dispatch('compositionend', '')");
+            await sleep(50);
+            return at;
+        };
+        const near = (v: unknown, x: number, y: number): boolean =>
+            Array.isArray(v) && Math.abs(Number(v[0]) - x) <= 12 && Math.abs(Number(v[1]) - y) <= 2;
+        const old = 'caret,primary,558,500,0,20';
+        for (const [label, at, x, y] of [
+            ['the old field told again after a click elsewhere is passed over for the click', await boxAfter([old], [600, 333], false, ['caret,none', old]), 600, 333],
+            ['a caret on a line not known before is taken, wherever the click was', await boxAfter([old], [600, 333], false, ['caret,none', 'caret,primary,200,100,1,20']), 200, 110],
+            ['a click back into the line known before takes its caret', await boxAfter([old], [700, 512], false, ['caret,none', old]), 558, 510],
+            ['a click that takes no focus leaves the caret', await boxAfter([old], [600, 333], false, []), 558, 510],
+            ['after a key the caret told is taken', await boxAfter([old], [600, 333], true, ['caret,none', old]), 558, 510],
+        ] as const) res.check(label, near(at, x, y), `box=${r(at)} expect about ${x},${y}`);
+    } finally {
+        await browser.close();
+    }
+}
+
+/**
+ * The field an IME composes in: held through clicks, taken back by a key typed
+ * with nothing focused, and on ChromeOS a new one to the input method after a
+ * click and when the window gets the focus. Never renewed while composing.
+ */
+async function runFieldFocus(res: Checks, url: string, chromeOS: boolean): Promise<void> {
+    const browser = await chromium.launch({ headless: true });
+    const name = chromeOS ? 'chromeos' : 'linux';
+    try {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, ...(chromeOS ? { userAgent: CROS_UA } : {}) });
+        const page = await context.newPage();
+        await ready(page, url);
+        await page.addStyleTag({ content: 'body { margin: 0 } #overlayInput { position: absolute; top: 0; left: 0; width: 1280px; height: 720px; opacity: 0 }' });
+        await js(page, 'window.__input.attach_context()');
+        await js(page, `(() => {
+            window.__focused = 0;
+            document.getElementById('overlayInput').addEventListener('focus', () => window.__focused++);
+        })()`);
+        const at = (): Promise<unknown> => js(page, 'document.activeElement.id');
+        const renewed = async (act: () => Promise<unknown>): Promise<unknown> => {
+            await js(page, 'window.__focused = 0');
+            await act();
+            await sleep(30);
+            return js(page, 'window.__focused');
+        };
+        const times = chromeOS ? 1 : 0;
+        let n = await renewed(() => page.mouse.click(600, 300));
+        res.check(`${name}: a click ${chromeOS ? 'renews the field once' : 'leaves the focused field alone'}`, n === times && await at() === 'overlayInput', `focus events=${r(n)}`);
+        n = await renewed(() => js(page, "window.dispatchEvent(new Event('focus'))"));
+        res.check(`${name}: the window's focus ${chromeOS ? 'renews it' : 'leaves it alone'}`, n === times, `focus events=${r(n)}`);
+        await js(page, "window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', 'fir')");
+        n = await renewed(() => page.mouse.click(600, 300));
+        res.check(`${name}: not while text is being composed`, n === 0, `focus events=${r(n)}`);
+        await js(page, "window.__dispatch('compositionend', '')");
+        await sleep(50);
+        await js(page, 'document.activeElement.blur(); window.__sent.length = 0');
+        await page.keyboard.press('a');
+        const sent = await js(page, "window.__sent.filter((m) => m.startsWith('kd,')).join(' ')");
+        res.check(`${name}: a key with nothing focused is sent and takes the field back`, await at() === 'overlayInput' && sent === 'kd,97', `active=${r(await at())} sent=${r(sent)}`);
     } finally {
         await browser.close();
     }
@@ -318,6 +399,8 @@ test('ime_composition', async () => {
         const { url } = served;
         await runSoftChord(res, url);
         await runAnchor(res, url);
+        await runFieldFocus(res, url, true);
+        await runFieldFocus(res, url, false);
         await runAssist(res, url, 'webkit');
         await runAssist(res, url, 'chromium');
         await runBranch(res, url, 'linux-ibus', null, null, [IBUS]);

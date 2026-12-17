@@ -14,7 +14,7 @@ build-backend = "maturin"
 
 [project]
 name = "selkies"
-version = "0.0.0.dev0"
+version = "2.3.0+hdw4s1"
 authors = [{name = "Selkies Project", email = "pypi@linuxserver.io"}]
 description = "Open-Source Low-Latency Linux WebRTC HTML5 Remote Desktop and 3D Graphics / Game Streaming Platform"
 readme = "README.md"

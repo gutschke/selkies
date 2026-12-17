@@ -50,6 +50,12 @@ pub trait WaylandSeat: Send + Sync {
     /// Tap keysyms through the app compositor's `org_kde_kwin_fake_input`; `Error::Unavailable`
     /// when none at `keyboard_keysym`'s version serves it.
     fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error>;
+    /// Whether the applications run under a Mutter driven directly, which can be typed into by
+    /// its own layout's keys and its desktop's IBus alone.
+    fn drives_mutter(&self) -> bool;
+    /// Type keysyms on the keys of Mutter's active layout, or as text through the desktop's IBus
+    /// where that layout lacks one; how many neither could carry, which are left out.
+    fn type_keysyms_mutter(&self, keysyms: Vec<u32>) -> Result<usize, Error>;
     /// Warp the pointer; the move's number, None without a running compositor.
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error>;
     /// Move the pointer by a delta; the move's number, None without a running compositor.
@@ -112,6 +118,14 @@ impl WaylandSeat for ScreenCapture {
 
     fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error> {
         ScreenCapture::type_keysyms_fake_input(self, &keysyms)
+    }
+
+    fn drives_mutter(&self) -> bool {
+        pixelflux::wayland::portal::mutter_direct()
+    }
+
+    fn type_keysyms_mutter(&self, keysyms: Vec<u32>) -> Result<usize, Error> {
+        ScreenCapture::type_keysyms_mutter(self, &keysyms)
     }
 
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error> {

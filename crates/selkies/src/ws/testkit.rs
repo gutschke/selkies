@@ -123,6 +123,11 @@ impl FakeCapture {
         }
     }
 
+    /// The capture ends by itself, as it does when its host compositor goes.
+    pub fn die(&self) {
+        *self.capturing.lock() = false;
+    }
+
     /// Still screen updates through the capture's channel, as a batch of their own.
     pub fn deliver_still(&self, still: Vec<StillUpdate>) {
         if let Some(tx) = self.tx.lock().as_ref() {

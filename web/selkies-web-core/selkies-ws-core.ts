@@ -144,7 +144,7 @@ import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen, captureAllowed } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
@@ -6309,6 +6309,8 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         skip('not connected', 'clipboardSkipNotConnected');
         return;
     }
+    const socket = websocket;
+    const isNewest = clipboardSync.startSend();
     const isBinary = data instanceof ArrayBuffer || data instanceof Uint8Array;
     let dataBytes;
     if (isBinary) {
@@ -6330,28 +6332,36 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         skip('already the current clipboard', 'clipboardSkipUnchanged');
         return;
     }
-    let transferAborted = false;
+    const isOpen = (): boolean => socket.readyState === WebSocket.OPEN;
     await sendClipboardChunked(dataBytes, mimeType, {
         worker: clipboardWorker,
-        send: (m: string): void => websocket!.send(m),
+        send: (m: string): void => socket.send(m),
         waitDrain: async (): Promise<boolean> => {
-            while (websocket!.bufferedAmount > CLIPBOARD_BACKLOG_BYTES) {
+            while (isOpen() && isNewest() && socket.bufferedAmount > CLIPBOARD_BACKLOG_BYTES) {
                 await new Promise((resolve: (value: unknown) => void): number => setTimeout(resolve, CLIPBOARD_BACKLOG_POLL_MS));
-                if (websocket!.readyState !== WebSocket.OPEN) {
-                    transferAborted = true;
-                    return false;
-                }
             }
-            return true;
+            return isOpen() && isNewest();
         },
         chunkRawBytes: CLIPBOARD_CHUNK_SIZE,
         nextTid: (): number => ++clipboardTransferCounter,
     });
-    if (!transferAborted && websocket.readyState === WebSocket.OPEN) {
+    if (!isNewest()) {
+        skip('a newer copy took its place', 'clipboardSkipReplaced');
+    } else if (isOpen()) {
         clipboardSync.markSynced(subject, mimeType);
     } else {
         skip('connection lost during send', 'clipboardSkipSendFailed');
     }
+}
+
+/** Tells the dashboard that a held paste was dropped, since the session would have pasted what was copied before. */
+function notifyPasteDropped(): void {
+    const message = 'Nothing was pasted: the clipboard is not ready yet. Paste again in a moment.';
+    console.warn(message);
+    window.postMessage({
+        type: 'fileUpload',
+        payload: { status: 'warning', fileName: 'clipboard-paste', message, code: 'clipboardPasteDropped' },
+    }, window.location.origin);
 }
 
 /**
@@ -6693,7 +6703,7 @@ function initWebsockets(): void {
   const clipboardGestures = createClipboardGestures({
     isChromium,
     clipboardSync,
-    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined): Promise<void> => sendClipboardData(data, mime),
+    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined, onSkip: ClipboardSkip | null | undefined): Promise<void> => sendClipboardData(data, mime, onSkip),
     canSync: (): boolean => !isSharedMode && !!window.clipboard_enabled && clipboard_seamless,
     canRead: (): boolean => !!clipboard_in_enabled,
     canWrite: (): boolean => !!clipboard_out_enabled,
@@ -6702,6 +6712,7 @@ function initWebsockets(): void {
     getDeferredWriteLanding: (): Promise<boolean> | null => deferredClipboardWriter.getLanding(),
     hasPendingServerWrite: (): boolean => deferredClipboardWriter.hasPending(),
     readLocalClipboard: readLocalClipboardAndSend,
+    onPasteDropped: notifyPasteDropped,
   });
   clipboardGestures.wire();
 
@@ -10663,7 +10674,8 @@ function setAudioSessionType(type: string): void {
  * Starts the microphone uplink: getUserMedia at 24 kHz mono with processing
  * on, the capture worklet, and the encode worker whose Opus frames go
  * straight onto the socket, so only encoded bytes cross the wire and the
- * server decodes in pcmflux. Blocked for shared viewers.
+ * server decodes in pcmflux. Blocked for shared viewers, and where the server
+ * takes no microphone (`captureAllowed`), which would prompt for nothing.
  *
  * @param [askedByServer] The session asked rather than the user, so a refusal
  *   latches instead of raising a dialog.
@@ -10672,6 +10684,11 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
   if (isSharedMode) {
     console.log("Shared mode: Microphone capture blocked.");
     isMicrophoneActive = false;
+    postSidebarButtonUpdate();
+    return;
+  }
+  if (!captureAllowed(lastServerSettings, 'microphone')) {
+    console.log("The server takes no microphone. Microphone capture blocked.");
     postSidebarButtonUpdate();
     return;
   }
@@ -10859,13 +10876,18 @@ let webcamLastFrameBytes = 0;
  * `webcam_max_bitrate`, the ceiling the WebRTC offer puts on the same camera,
  * and the send queue is bounded by it. Frames are dropped rather than queued
  * while the socket is backed up (`WEBCAM_QUEUE_MS`). Blocked for shared
- * viewers.
+ * viewers, and where the server takes no webcam (`captureAllowed`).
  *
  * @param [askedByServer] The session asked rather than the user, so a refusal
  *   latches instead of raising a dialog.
  */
 function startWebcamCapture(askedByServer: boolean = false): void {
   if (isSharedMode || webcamCapture) {
+    return;
+  }
+  if (!captureAllowed(lastServerSettings, 'webcam')) {
+    console.log("The server takes no webcam. Webcam capture blocked.");
+    postSidebarButtonUpdate();
     return;
   }
   webcamCapture = new WebcamCapture({

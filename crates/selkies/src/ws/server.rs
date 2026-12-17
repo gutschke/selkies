@@ -76,7 +76,7 @@ use crate::ws::relay::{
     VideoRelay,
 };
 use crate::ws::state::{
-    CaptureInstance, DisplayState, Registry, ServerState, json_f64, json_i64, sanitize,
+    CaptureInstance, DisplayState, Fitted, Registry, ServerState, json_f64, json_i64, sanitize,
     with_live_stream_settings,
 };
 use crate::ws::uplink::Gauge;
@@ -1662,7 +1662,14 @@ impl WsService {
             if d.force_aligned_resolution {
                 (w, h) = align_dims_16(w, h);
             }
-            if d.width == w && d.height == h {
+            if (d.width, d.height) == (w, h)
+                || d.fitted
+                    == Some(Fitted {
+                        asked: (w, h),
+                        became: (d.width, d.height),
+                        scale: d.scale,
+                    })
+            {
                 debug!(target: "display", "Redundant resize request for {display_id} to {w}x{h}. No action.");
                 return;
             }
@@ -1788,6 +1795,13 @@ impl WsService {
             let mut st = self.st.lock();
             if let Some(d) = st.displays.get_mut(display_id) {
                 if d.laid_out.is_none_or(|laid| laid == (d.width, d.height)) {
+                    if (d.width, d.height) != (w, h) {
+                        d.fitted = Some(Fitted {
+                            asked: (d.width, d.height),
+                            became: (w, h),
+                            scale: if scale > 0.0 { scale } else { d.scale },
+                        });
+                    }
                     d.width = w;
                     d.height = h;
                     d.laid_out = Some((w, h));
@@ -3397,8 +3411,26 @@ impl WsService {
         display_id: String,
         mut rx: broadcast::Receiver<Arc<FrameBatch>>,
     ) {
+        let mut check = tokio::time::interval(Duration::from_secs(1));
+        let (mut captured, mut silent) = (false, 0);
         loop {
-            let batch = match rx.recv().await {
+            let received = tokio::select! {
+                received = rx.recv() => received,
+                _ = check.tick(), if Self::is_wayland() && silent < 2 => {
+                    // A capture whose host compositor is gone ends without a word, and a page
+                    // would keep its last picture. Two readings apart, since a rebuild passes
+                    // through the same state.
+                    let alive = self.capture_of(&display_id).is_some_and(|c| c.is_capturing());
+                    captured |= alive;
+                    silent = if alive || !captured { 0 } else { silent + 1 };
+                    if silent == 2 {
+                        warn!(target: "ws", "The capture of '{display_id}' ended by itself; telling its clients.");
+                        self.tell_everyone("DESKTOP_LOST").await;
+                    }
+                    continue;
+                }
+            };
+            let batch = match received {
                 Ok(batch) => batch,
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     debug!(target: "ws", "Fan-out for '{display_id}' fell {missed} frames behind; asking for a key frame.");

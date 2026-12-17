@@ -51,6 +51,7 @@
 //! place, and the portal stream is asked for at most the capture's rate so no frame is
 //! produced only to be dropped.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -102,6 +103,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::encoders::vaapi::DmabufReader;
 use crate::wayland::cursor::CursorJob;
 use crate::wayland::eiclient::EiInjector;
+use crate::wayland::mutterclip::{self, ClipboardLink};
 use crate::wayland::portal::{self, PortalSession, PortalStream};
 use crate::wayland::pwcapture::{PwCore, PwStream, StreamConfig};
 use crate::wayland::wlclient::{
@@ -292,18 +294,21 @@ struct LayoutSlot {
     paint_cursor: bool,
     /// The capture's rate in millihertz, the most a portal stream is asked to deliver.
     fps_milli: u32,
+    /// The scale a directly driven Mutter gives the display's monitor; None on other hosts.
+    scale: Option<f32>,
 }
 
 /// What a capture thread is currently aiming at: the encoder's dimensions, the buffer
 /// type its consumer can take, and whether the host paints the cursor in. A size or
 /// buffer-type change forces a slot renegotiation; a cursor change reopens the ext
 /// session, whose option is fixed at creation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Want {
     size: (i32, i32),
     zero_copy: Option<DmabufReader>,
     paint_cursor: bool,
     fps_milli: u32,
+    scale: Option<f32>,
 }
 
 enum ToHost {
@@ -315,6 +320,7 @@ enum ToHost {
         zero_copy: Option<DmabufReader>,
         paint_cursor: bool,
         fps_milli: u32,
+        scale: Option<f32>,
     },
     /// Slot return; `generation` guards against slots recycled by a renegotiation
     /// while the consumer still held the frame.
@@ -1266,7 +1272,13 @@ impl HostSession {
             .seat
             .clone()
             .ok_or("host compositor advertises no wl_seat")?;
-        if state.outputs.is_empty() {
+        // Driven directly, a headless Mutter starts with no monitor at all, and the one display
+        // is grown on a virtual monitor whose session carries the input as well.
+        let direct_only = portal::mutter_direct() && state.outputs.is_empty();
+        if portal::mutter_direct() && !direct_only {
+            return Err("Mutter's API is driven directly (PIXELFLUX_MUTTER_DIRECT), which serves a host with no monitor alone, and this host has one".into());
+        }
+        if state.outputs.is_empty() && !direct_only {
             return Err("host compositor has no wl_output".into());
         }
         let native_capture =
@@ -1280,7 +1292,12 @@ impl HostSession {
         } else {
             0
         };
-        let portal = if !native_capture || portal_devices != 0 {
+        let portal = if direct_only {
+            PortalSession::probe().map_err(|why| {
+                format!("host compositor has no monitor, and Mutter's API does not answer ({why})")
+            })?;
+            None
+        } else if !native_capture || portal_devices != 0 {
             match PortalSession::probe() {
                 Ok(()) => Some(PortalCtl::spawn(!native_capture, portal_devices)),
                 Err(_) if native_capture => None,
@@ -1293,7 +1310,11 @@ impl HostSession {
         } else {
             None
         };
-        if !native_capture {
+        if direct_only {
+            println!(
+                "[HostCapture] host has no monitor; one display grows on a virtual monitor through Mutter's own ScreenCast and RemoteDesktop API."
+            );
+        } else if !native_capture {
             println!(
                 "[HostCapture] host offers no capture protocol; frames come through the xdg-desktop-portal ScreenCast."
             );
@@ -1316,7 +1337,9 @@ impl HostSession {
             None => {
                 eprintln!(
                     "[HostCapture] no zwp_virtual_keyboard_manager_v1: keyboard {}.",
-                    if portal.is_some() {
+                    if direct_only {
+                        "goes through Mutter's remote-desktop session"
+                    } else if portal.is_some() {
                         "goes through the portal by keysym"
                     } else {
                         "injection disabled"
@@ -1330,7 +1353,9 @@ impl HostSession {
             None => {
                 eprintln!(
                     "[HostCapture] no zwlr_virtual_pointer_manager_v1: pointer {}.",
-                    if portal.is_some() {
+                    if direct_only {
+                        "goes through Mutter's remote-desktop session"
+                    } else if portal.is_some() {
                         "goes through the portal"
                     } else {
                         "injection disabled"
@@ -1374,7 +1399,7 @@ impl HostSession {
                 .join(", ")
         );
 
-        let grow = portal.is_some()
+        let grow = (portal.is_some() || direct_only)
             && !native_capture
             && host_capacity(
                 names.len(),
@@ -1382,6 +1407,12 @@ impl HostSession {
                 crate::wayland::mutterclient::available(),
                 state.scales.iter().all(|s| *s <= 1),
             ) > names.len();
+        if direct_only && !grow {
+            return Err("Mutter's API is driven directly, but no virtual monitor can grow on this host (a capture protocol is offered, or DisplayConfig does not answer)".into());
+        }
+        if direct_only {
+            crate::wayland::ibuscaret::follow();
+        }
         if grow {
             println!("[HostCapture] one more display can grow on a portal virtual monitor.");
         }
@@ -1408,7 +1439,7 @@ impl HostSession {
             let gbm_path = gbm_path.clone();
             let alive = alive.clone();
             let portal_ctl = if grown {
-                let ctl = PortalCtl::spawn_virtual();
+                let ctl = PortalCtl::spawn_virtual(if direct_only { portal_devices } else { 0 });
                 grown_ctl = Some(ctl.clone());
                 Some(ctl)
             } else {
@@ -1481,6 +1512,12 @@ impl HostSession {
                 .map_err(|e| format!("spawn: {e}"))?;
         }
 
+        // The grown display is the only output, so input pairs it with its stream as rank 0.
+        let (portal, geoms) = if direct_only {
+            (grown_ctl.clone(), vec![OutputGeom::default()])
+        } else {
+            (portal, geoms)
+        };
         let layout = Mutex::new(std::collections::BTreeMap::new());
         let mut keyboard = HostKeyboardState::default();
         let has_keyboard =
@@ -1619,22 +1656,23 @@ impl HostSession {
         self.layouts.lock().unwrap().outcome(epoch)
     }
 
-    /// Aim `display_id` at `width`x`height`: assigns every active display its
+    /// Aim `display_id` at `size`: assigns every active display its
     /// host output (by rank), asks the host for all modes and positions in one
     /// atomic configuration, and points the capture threads at their sizes and
     /// buffer types; frames gate until the host applies them. `zero_copy` names the
     /// layouts this display's encoder reads where it imports dmabufs, and the host is
     /// offered only those; `None`, a CPU consumer, needs shm frames it can read, and gets
-    /// them even on a GPU-capable host. Returns the layout request's epoch for
-    /// [`layout_outcome`]; nothing here waits on the host.
+    /// them even on a GPU-capable host. `scale` is the monitor's on a directly driven Mutter,
+    /// one it offers for that size (`mutterclient::fit_scale`). Returns the layout request's
+    /// epoch for [`layout_outcome`]; nothing here waits on the host.
     pub fn start_capture(
         &self,
         display_id: u32,
-        width: i32,
-        height: i32,
+        size: (i32, i32),
         zero_copy: Option<DmabufReader>,
         paint_cursor: bool,
         fps: f64,
+        scale: Option<f32>,
     ) -> u64 {
         if let Some(ctl) = &self.portal {
             ctl.set_paint(paint_cursor);
@@ -1642,10 +1680,11 @@ impl HostSession {
         let assignments = {
             let mut layout = self.layout.lock().unwrap();
             let slot = layout.entry(display_id).or_default();
-            slot.want = (width, height);
+            slot.want = size;
             slot.zero_copy = zero_copy;
             slot.paint_cursor = paint_cursor;
             slot.fps_milli = fps_milli(fps);
+            slot.scale = scale;
             slot.active = true;
             let active: Vec<(u32, LayoutSlot)> = layout
                 .iter()
@@ -1980,6 +2019,40 @@ impl HostSession {
         });
     }
 
+    /// Type characters, by keysym, on the keys the host's own layout has for them, through libei;
+    /// `dropped` hears how many had none, or is let go unanswered where there is no libei. With
+    /// `whole`, nothing is typed where that is any.
+    pub fn type_text(
+        &self,
+        keysyms: Vec<u32>,
+        whole: bool,
+        dropped: std::sync::mpsc::Sender<usize>,
+    ) {
+        if let Some(live) = self.portal_ei() {
+            live.ei.as_ref().unwrap().text(keysyms, whole, dropped);
+        }
+    }
+
+    /// Have `done` hear once the host took in all libei input before, with the keys (evdev) its
+    /// layout has for `keysyms` and the time since the last one typed, or let it go where there is
+    /// no libei.
+    pub fn sync_input(
+        &self,
+        keysyms: &'static [u32],
+        done: std::sync::mpsc::Sender<crate::wayland::eiclient::Synced>,
+    ) {
+        if let Some(live) = self.portal_ei() {
+            live.ei.as_ref().unwrap().sync(keysyms, done);
+        }
+    }
+
+    /// Press and release `keys` (evdev) through libei, behind all input before.
+    pub fn tap_keys(&self, keys: Vec<u32>) {
+        if let Some(live) = self.portal_ei() {
+            live.ei.as_ref().unwrap().tap(keys);
+        }
+    }
+
     /// Run `f` with the portal session while one is live.
     fn with_portal(&self, f: impl FnOnce(&PortalSession)) {
         if let Some(live) = self.portal.as_ref().and_then(|c| c.live()) {
@@ -2046,14 +2119,17 @@ impl HostSession {
             .collect()
     }
 
-    /// The scale of the host output under a union-layout point: its display's capture size
-    /// over the logical size the portal's stream announces for it, else the output's mode
-    /// over its integer scale.
+    /// The scale of the host output under a union-layout point: the one its display gave it,
+    /// where Mutter is driven directly, else its display's capture size over the logical size
+    /// the portal's stream announces for it, else the output's mode over its integer scale.
     fn scale_at(&self, x: f64, y: f64) -> f64 {
         let slots = self.active_slots();
         let Some(rank) = nearest_slot(&slots, x, y) else {
             return 1.0;
         };
+        if let Some(scale) = slots[rank].scale {
+            return f64::from(scale);
+        }
         let logical = self
             .portal
             .as_ref()
@@ -2434,8 +2510,15 @@ impl LayoutSlot {
             zero_copy: self.zero_copy,
             paint_cursor: self.paint_cursor,
             fps_milli: self.fps_milli,
+            scale: self.scale,
         }
     }
+}
+
+/// A monitor of `size` pixels in logical ones at `scale`, which divides it, if it has one.
+fn logical_size(size: (i32, i32), scale: Option<f32>) -> (i32, i32) {
+    let edge = |px: i32| scale.map_or(px, |s| (px as f32 / s).round() as i32);
+    (edge(size.0), edge(size.1))
 }
 
 /// The active slot holding `(x, y)`, else the one nearest to it, by rank.
@@ -2608,6 +2691,9 @@ fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> Vec<Option<
 /// A live portal session: the D-Bus session, and the PipeWire connection its streams live on
 /// when frames come through it.
 pub(crate) struct PortalLive {
+    /// The clipboard the session carries where it is Mutter's own. Declared first, so it is let
+    /// go of before the session closes.
+    _clipboard: Option<ClipboardLink>,
     pub(crate) session: PortalSession,
     pub(crate) core: Option<Arc<PwCore>>,
     /// Numbers the session so an output thread notices a reopened one.
@@ -2615,6 +2701,48 @@ pub(crate) struct PortalLive {
     /// The libei injector when the portal handed out an EIS socket; input then rides it
     /// instead of the portal's `Notify*` methods, which the session refuses once EIS is on.
     ei: Option<EiInjector>,
+}
+
+/// How many opens in a row may fail before a direct session counts as lost, and the pause
+/// between two.
+const REOPEN_FAILURES: u32 = 3;
+const REOPEN_PAUSE: Duration = Duration::from_millis(250);
+/// How many times Mutter may end a direct session within `CLOSED_WINDOW` before it stays ended.
+const CLOSED_LIMIT: usize = 8;
+const CLOSED_WINDOW: Duration = Duration::from_secs(60);
+/// How long a display may want a direct session and have none, a bus call that hangs included.
+const MISSING_LIMIT: Duration = Duration::from_secs(12);
+
+/// What bounds the reopening of a direct session that Mutter ended or refused.
+#[derive(Default)]
+struct Reopens {
+    failed: u32,
+    closed: VecDeque<Instant>,
+}
+
+impl Reopens {
+    /// Mutter ended the session: whether another may be opened.
+    fn closed(&mut self, at: Instant) -> bool {
+        self.closed.push_back(at);
+        while self
+            .closed
+            .front()
+            .is_some_and(|&t| at.duration_since(t) > CLOSED_WINDOW)
+        {
+            self.closed.pop_front();
+        }
+        self.closed.len() < CLOSED_LIMIT
+    }
+
+    /// An open failed: whether to try again.
+    fn failed(&mut self) -> bool {
+        self.failed += 1;
+        self.failed < REOPEN_FAILURES
+    }
+
+    fn opened(&mut self) {
+        self.failed = 0;
+    }
 }
 
 #[derive(Default)]
@@ -2630,6 +2758,7 @@ struct PortalInner {
     /// Whether a session should be open: always for a host's monitors, only while its
     /// display captures for a virtual monitor.
     wanted: bool,
+    reopens: Reopens,
 }
 
 /// Session-wide portal state: the session thread opens (and, when the host's monitors are to
@@ -2642,6 +2771,8 @@ pub(crate) struct PortalCtl {
     devices: u32,
     /// The session selects one virtual monitor, which exists only while the session does.
     virtual_src: bool,
+    /// The session is Mutter's own (`mutter_direct`), reopened when Mutter ends it.
+    direct: bool,
 }
 
 impl PortalCtl {
@@ -2651,8 +2782,10 @@ impl PortalCtl {
 
     /// A controller for a grown display: its session opens on the display's first Start and
     /// closes when the display goes idle, taking its virtual monitor with it.
-    fn spawn_virtual() -> Arc<Self> {
-        Self::spawn_with(true, 0, true)
+    /// `devices` makes it the input session too, where it is the only session (`mutter_direct`
+    /// on a host with no monitor).
+    fn spawn_virtual(devices: u32) -> Arc<Self> {
+        Self::spawn_with(true, devices, true)
     }
 
     fn spawn_with(capture: bool, devices: u32, virtual_src: bool) -> Arc<Self> {
@@ -2665,6 +2798,7 @@ impl PortalCtl {
             capture,
             devices,
             virtual_src,
+            direct: virtual_src && portal::mutter_direct(),
         });
         let worker = ctl.clone();
         let _ = std::thread::Builder::new()
@@ -2713,6 +2847,28 @@ impl PortalCtl {
         }
         inner.live = None;
         self.changed.notify_all();
+    }
+
+    /// Mutter ended the session of `epoch`: the session thread opens another while the display
+    /// still wants one, and the display's capture follows it. A session already replaced or
+    /// closed here is none of its business; one that keeps ending is lost.
+    fn session_ended(&self, epoch: u64) {
+        let old = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.live.as_ref().is_none_or(|l| l.epoch != epoch) {
+                return;
+            }
+            let old = inner.live.take();
+            if inner.reopens.closed(Instant::now()) {
+                eprintln!("[HostCapture] Mutter ended the session; opening another.");
+            } else {
+                eprintln!("[HostCapture] session lost: Mutter keeps ending it");
+                inner.dead = Some("Mutter keeps ending the session".into());
+            }
+            self.changed.notify_all();
+            old
+        };
+        drop(old);
     }
 
     fn close(&self) {
@@ -2805,7 +2961,7 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
         let cursor_mode = session_cursor_request(ctl.capture, ctl.virtual_src, paint);
         let open = |devices: u32| {
             (if ctl.virtual_src {
-                PortalSession::open_virtual(cursor_mode, token.as_deref())
+                PortalSession::open_virtual(devices, cursor_mode, token.as_deref())
             } else {
                 PortalSession::open(ctl.capture, devices, cursor_mode, token.as_deref())
             })
@@ -2821,8 +2977,9 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
         // A host that grants the screen but refuses the input devices answers the whole request as
         // a refusal, so asking again for capture alone is what turns that into a session with
         // video and no injection, rather than no session at all.
+        // Mutter's own API refuses no device, so there a failure is the session's.
         let opened = match open(ctl.devices) {
-            Err(e) if ctl.capture && ctl.devices != 0 => {
+            Err(e) if ctl.capture && ctl.devices != 0 && !ctl.direct => {
                 eprintln!(
                     "[HostCapture] portal refused keyboard and pointer ({e}); capturing without them."
                 );
@@ -2830,8 +2987,19 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
             }
             other => other,
         };
+        // Prefer libei where the backend offers it: the injector is kept only once its
+        // handshake binds a device, and a successful ConnectToEIS makes the session
+        // refuse the Notify* methods, so the choice stands for the session's life. The
+        // handshake waits on the host, so it runs outside the lock the compositor thread reads.
+        let opened = opened.map(|(session, core)| {
+            let ei = (session.devices != 0 && session.eis_capable())
+                .then(|| open_eis(&session))
+                .flatten();
+            let clipboard = mutterclip::attach(&session);
+            (session, core, ei, clipboard)
+        });
         let mut inner = ctl.inner.lock().unwrap();
-        if !inner.wanted || inner.closed {
+        if !inner.wanted || inner.closed || inner.dead.is_some() {
             // The display went idle, or the host session ended, while the portal answered:
             // the session closes outside the lock, taking a virtual monitor nothing reads.
             drop(inner);
@@ -2839,17 +3007,12 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
             continue;
         }
         match opened {
-            Ok((session, core)) => {
+            Ok((session, core, ei, clipboard)) => {
                 inner.epoch += 1;
+                inner.reopens.opened();
                 if session.restore_token.is_some() {
                     inner.restore_token.clone_from(&session.restore_token);
                 }
-                // Prefer libei where the backend offers it: the injector is kept only once its
-                // handshake binds a device, and a successful ConnectToEIS makes the session
-                // refuse the Notify* methods, so the choice stands for the session's life.
-                let ei = (session.devices != 0 && session.eis_capable())
-                    .then(|| open_eis(&session))
-                    .flatten();
                 println!(
                     "[HostCapture] portal session open: {} stream(s), devices {}{}, cursor {}, input via {}.",
                     session.streams.len(),
@@ -2882,11 +3045,21 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                     );
                 }
                 inner.live = Some(Arc::new(PortalLive {
+                    _clipboard: clipboard,
                     session,
                     core,
                     epoch: inner.epoch,
                     ei,
                 }));
+            }
+            Err(e) if ctl.direct => {
+                eprintln!("[HostCapture] virtual monitor session failed: {e}");
+                if inner.reopens.failed() {
+                    drop(inner);
+                    std::thread::sleep(REOPEN_PAUSE);
+                    continue;
+                }
+                inner.dead = Some(e);
             }
             Err(e) if ctl.virtual_src => {
                 eprintln!("[HostCapture] virtual monitor session failed: {e}");
@@ -2913,7 +3086,7 @@ fn open_eis(session: &PortalSession) -> Option<EiInjector> {
             return None;
         }
     };
-    match EiInjector::spawn(fd) {
+    match EiInjector::spawn(fd, portal::mutter_direct()) {
         Ok(ei) => Some(ei),
         Err(e) => {
             eprintln!(
@@ -2958,6 +3131,7 @@ fn portal_capture_loop(
     let mut origin = (0, 0);
     let mut stream: Option<(PwStream, u64)> = None;
     let mut warned_unshared = false;
+    let mut missing: Option<Instant> = None;
     loop {
         let first = match from_main.recv_timeout(Duration::from_millis(100)) {
             Ok(m) => Some(m),
@@ -2997,6 +3171,7 @@ fn portal_capture_loop(
                     zero_copy,
                     paint_cursor,
                     fps_milli,
+                    scale,
                 } => {
                     origin = at;
                     want = Some(Want {
@@ -3004,6 +3179,7 @@ fn portal_capture_loop(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale,
                     });
                     if grown {
                         ctl.set_paint(paint_cursor);
@@ -3012,14 +3188,32 @@ fn portal_capture_loop(
                 }
             }
         }
+        if let Some(l) = ctl.live()
+            && l.session.ended()
+        {
+            ctl.session_ended(l.epoch);
+        }
         let live = ctl.live();
         if let Some((_, epoch)) = &stream
             && live.as_ref().is_none_or(|l| l.epoch != *epoch)
         {
             stream = None;
         }
-        let Some(w) = want else { continue };
-        let Some(live) = live else { continue };
+        let Some(w) = want else {
+            missing = None;
+            continue;
+        };
+        let Some(live) = live else {
+            if ctl.dead() {
+                return Err("the session is lost".into());
+            }
+            if ctl.direct && missing.get_or_insert_with(Instant::now).elapsed() > MISSING_LIMIT {
+                ctl.mark_dead(format!("output {index}: Mutter opens no session"));
+                return Err("Mutter opens no session".into());
+            }
+            continue;
+        };
+        missing = None;
         let Some(core) = live.core.as_ref() else {
             continue;
         };
@@ -3044,10 +3238,10 @@ fn portal_capture_loop(
                 size: w.size,
                 // The logical size the portal announces for the stream, as injection reads it
                 // (`HostSession::scale_at`), else the output's. A grown monitor's is the
-                // display's: the host is unscaled, and the monitor takes its size from the
-                // stream after the portal announced one.
+                // display's over the scale the stream asks for, if any: the monitor takes its
+                // size from the stream after the portal announced one.
                 logical: if grown {
-                    w.size
+                    logical_size(w.size, w.scale)
                 } else {
                     assigned
                         .and_then(|si| live.session.streams[si].size)
@@ -3056,6 +3250,7 @@ fn portal_capture_loop(
                 },
             },
             exact_size,
+            scale: w.scale,
             draw_cursor: consumer_paints_cursor(w.paint_cursor, live.session.cursor_mode),
         };
         match &stream {
@@ -3676,6 +3871,7 @@ fn capture_loop(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale: None,
                     };
                     if want != Some(next) {
                         warned_mismatch = false;
@@ -4029,6 +4225,7 @@ fn capture_loop_ext(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale: None,
                     };
                     if *want != Some(next) {
                         warned_mismatch = false;
@@ -4409,6 +4606,7 @@ fn drain_ctl(
                     zero_copy,
                     paint_cursor,
                     fps_milli,
+                    scale: None,
                 };
                 if *want != Some(next) {
                     *want = Some(next);
@@ -4557,6 +4755,40 @@ mod tests {
         let mut dst = vec![0u8; 8];
         convert_shm_row(&src, &mut dst, 4, true);
         assert_eq!(dst, vec![2, 1, 0, 3, 6, 5, 4, 7]);
+    }
+
+    /// Quick presses of GNOME's stop button are each answered by a new session; a host that ends
+    /// every session as it opens is not asked for ever.
+    #[test]
+    fn a_session_mutter_ends_is_reopened_a_bounded_number_of_times() {
+        let start = Instant::now();
+        let mut r = Reopens::default();
+        for i in 0..CLOSED_LIMIT as u64 - 1 {
+            assert!(r.closed(start + Duration::from_secs(i)), "press {i}");
+        }
+        assert!(!r.closed(start + Duration::from_secs(CLOSED_LIMIT as u64)));
+
+        let mut r = Reopens::default();
+        for i in 0..50 {
+            assert!(
+                r.closed(start + CLOSED_WINDOW / 4 * i),
+                "a press every quarter of the window is no loop"
+            );
+        }
+    }
+
+    /// Failed opens count in a row: one that succeeds starts the count again.
+    #[test]
+    fn a_session_mutter_refuses_is_given_up_after_a_few_tries() {
+        let mut r = Reopens::default();
+        for _ in 1..REOPEN_FAILURES {
+            assert!(r.failed());
+        }
+        r.opened();
+        for _ in 1..REOPEN_FAILURES {
+            assert!(r.failed());
+        }
+        assert!(!r.failed());
     }
 
     /// A grown display's session asks for the cursor metadata whatever the page wants, so a
@@ -5031,6 +5263,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         assert_eq!(
             output_fraction(&slot, 1, 0, 100.0 + 960.0, 50.0 + 540.0),
@@ -5056,6 +5289,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         assert_eq!(
             stream_point(&slot, (2040, 1152), 1920.0 + 3000.0, 2000.0),
@@ -5065,6 +5299,21 @@ mod tests {
             stream_point(&slot, (2040, 1152), 1920.0 + 9000.0, -5.0),
             (2039.0, 0.0)
         );
+    }
+
+    /// What a relative pixel and a finger's scroll are divided by on a monitor Mutter scales.
+    #[test]
+    fn a_scaled_monitor_is_smaller_in_logical_pixels() {
+        assert_eq!(logical_size((2560, 1312), None), (2560, 1312));
+        assert_eq!(logical_size((2560, 1312), Some(2.0)), (1280, 656));
+        assert_eq!(logical_size((2560, 1312), Some(4.0 / 3.0)), (1920, 984));
+        let place = crate::wayland::pwcapture::CursorPlace {
+            origin: (0, 0),
+            size: (1600, 820),
+            logical: logical_size((1600, 820), Some(1.25)),
+        };
+        let at = crate::wayland::pwcapture::host_pointer_at(place, (1600, 820), 1000, 400, 0);
+        assert_eq!((at.x, at.y, at.scale), (1000.0, 400.0, 1.25));
     }
 
     /// A cursor meta comes back as the union point the pointer was injected at: placing it
@@ -5079,6 +5328,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         let logical = (2040, 1152);
         let (lx, ly) = stream_point(&slot, logical, 1920.0 + 3000.0, 2000.0);

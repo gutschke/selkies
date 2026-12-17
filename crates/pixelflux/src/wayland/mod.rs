@@ -23,6 +23,10 @@ pub mod foreign_toplevel;
 pub mod frontend;
 /// Host-capture mode: capture/inject as a client of an external compositor.
 pub mod host;
+/// The text caret of a directly driven Mutter's desktop, as its IBus is told it.
+mod ibuscaret;
+/// Text no key of a directly driven Mutter types, committed through the desktop's IBus.
+pub mod ibuscommit;
 /// KDE client growing, removing, and arranging a nested KWin session's screens.
 pub mod kdeclient;
 /// Generated bindings for the KDE output protocols vendored under `protocols/`.
@@ -31,6 +35,8 @@ pub mod kdeproto;
 pub mod keymap;
 /// Mutter host arranger placing a GNOME host's monitors through DisplayConfig.
 pub mod mutterclient;
+/// The clipboard of a directly driven Mutter session, over its RemoteDesktop API.
+pub mod mutterclip;
 /// Output-management client scaling a nested app compositor's screens.
 pub mod outclient;
 /// xdg-desktop-portal RemoteDesktop/ScreenCast session: streams and input for hosts without

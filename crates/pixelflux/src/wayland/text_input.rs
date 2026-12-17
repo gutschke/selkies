@@ -215,6 +215,12 @@ pub fn set_sink(sink: Option<Arc<dyn TextCaretSink>>) {
     deliver(Job::Sink(sink));
 }
 
+/// Report the caret of a directly driven Mutter's desktop, whose programs are not this
+/// compositor's clients ([`super::ibuscaret`]).
+pub(super) fn report(caret: Option<TextCaret>) {
+    deliver(Job::Caret(caret));
+}
+
 fn focused_surface(state: &AppState) -> Option<WlSurface> {
     state
         .text_input

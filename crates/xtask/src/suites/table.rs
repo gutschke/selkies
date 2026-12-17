@@ -79,6 +79,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/audio_multistream_audit.ts", "unit", 120),
     suite("tools/opus_wasm_fallback_audit.ts", "unit", 120),
     suite("tools/mic_worklet_rate_audit.ts", "unit", 120),
+    suite("tools/capture_prompt_audit.ts", "unit", 120),
     suite("tools/pointer_lock_audit.ts", "unit", 120),
     suite("tools/app_commands_audit.ts", "unit", 120),
     suite("tools/session_token_audit.ts", "unit", 120),
