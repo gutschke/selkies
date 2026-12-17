@@ -14,7 +14,7 @@
  * since read-only ends composition too; the overlay follows it at once and an
  * input attached later starts from it. A field made read-only mid-composition
  * may never be sent its `compositionend`, so turning the setting on abandons a
- * composition under way in the overlay itself: the preedit is erased and the
+ * composition under way in the overlay itself: the preedit is hidden and the
  * keys after it are keys again.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
@@ -99,16 +99,15 @@ function composing(preedit: string, inAssist = false): { input: Input; keys: num
     input._guac_markEvent = (): boolean => true;
     return { input, keys };
 }
-const BACKSPACE = 0xff08;
 {
     const { input, keys } = composing('\u306b\u307b');
     input.setKeysOnly(true);
-    check('turned on mid-composition, the preedit streamed so far is erased',
-          keys.length === 2 && keys.every((k) => k === BACKSPACE), keys.join(','));
+    check('turned on mid-composition, the preedit is dropped and no key sent for it',
+          keys.length === 0 && input.compositionString === '', keys.join(','));
     check('and nothing composes any more, so the next key is a key',
           !input.isComposing && input.compositionString === '', `${input.isComposing} "${input.compositionString}"`);
     input._compositionEnd(standIn<CompositionEvent>({ data: '\u65e5\u672c' }));
-    check('an end that arrives after all sends nothing', keys.length === 2, keys.join(','));
+    check('an end that arrives after all sends nothing', keys.length === 0, keys.join(','));
 }
 {
     const { input, keys } = composing('', true);
