@@ -6309,6 +6309,8 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         skip('not connected', 'clipboardSkipNotConnected');
         return;
     }
+    const socket = websocket;
+    const isNewest = clipboardSync.startSend();
     const isBinary = data instanceof ArrayBuffer || data instanceof Uint8Array;
     let dataBytes;
     if (isBinary) {
@@ -6330,28 +6332,36 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         skip('already the current clipboard', 'clipboardSkipUnchanged');
         return;
     }
-    let transferAborted = false;
+    const isOpen = (): boolean => socket.readyState === WebSocket.OPEN;
     await sendClipboardChunked(dataBytes, mimeType, {
         worker: clipboardWorker,
-        send: (m: string): void => websocket!.send(m),
+        send: (m: string): void => socket.send(m),
         waitDrain: async (): Promise<boolean> => {
-            while (websocket!.bufferedAmount > CLIPBOARD_BACKLOG_BYTES) {
+            while (isOpen() && isNewest() && socket.bufferedAmount > CLIPBOARD_BACKLOG_BYTES) {
                 await new Promise((resolve: (value: unknown) => void): number => setTimeout(resolve, CLIPBOARD_BACKLOG_POLL_MS));
-                if (websocket!.readyState !== WebSocket.OPEN) {
-                    transferAborted = true;
-                    return false;
-                }
             }
-            return true;
+            return isOpen() && isNewest();
         },
         chunkRawBytes: CLIPBOARD_CHUNK_SIZE,
         nextTid: (): number => ++clipboardTransferCounter,
     });
-    if (!transferAborted && websocket.readyState === WebSocket.OPEN) {
+    if (!isNewest()) {
+        skip('a newer copy took its place', 'clipboardSkipReplaced');
+    } else if (isOpen()) {
         clipboardSync.markSynced(subject, mimeType);
     } else {
         skip('connection lost during send', 'clipboardSkipSendFailed');
     }
+}
+
+/** Tells the dashboard that a held paste was dropped, since the session would have pasted what was copied before. */
+function notifyPasteDropped(): void {
+    const message = 'Nothing was pasted: the clipboard is not ready yet. Paste again in a moment.';
+    console.warn(message);
+    window.postMessage({
+        type: 'fileUpload',
+        payload: { status: 'warning', fileName: 'clipboard-paste', message, code: 'clipboardPasteDropped' },
+    }, window.location.origin);
 }
 
 /**
@@ -6693,7 +6703,7 @@ function initWebsockets(): void {
   const clipboardGestures = createClipboardGestures({
     isChromium,
     clipboardSync,
-    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined): Promise<void> => sendClipboardData(data, mime),
+    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined, onSkip: ClipboardSkip | null | undefined): Promise<void> => sendClipboardData(data, mime, onSkip),
     canSync: (): boolean => !isSharedMode && !!window.clipboard_enabled && clipboard_seamless,
     canRead: (): boolean => !!clipboard_in_enabled,
     canWrite: (): boolean => !!clipboard_out_enabled,
@@ -6702,6 +6712,7 @@ function initWebsockets(): void {
     getDeferredWriteLanding: (): Promise<boolean> | null => deferredClipboardWriter.getLanding(),
     hasPendingServerWrite: (): boolean => deferredClipboardWriter.hasPending(),
     readLocalClipboard: readLocalClipboardAndSend,
+    onPasteDropped: notifyPasteDropped,
   });
   clipboardGestures.wire();
 

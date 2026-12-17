@@ -2958,7 +2958,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const clipboardGestures = createClipboardGestures({
 		isChromium,
 		clipboardSync,
-		sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined): Promise<void> => sendClipboardData(data, mime),
+		sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined, onSkip: ClipboardSkip | null | undefined): Promise<void> => sendClipboardData(data, mime, onSkip),
 		canSync: (): boolean => !isSharedMode && clipboardStatus === "enabled" && !!window.clipboard_enabled && clipboard_seamless,
 		canRead: (): boolean => !!clipboard_in_enabled,
 		canWrite: (): boolean => !!clipboard_out_enabled,
@@ -2967,6 +2967,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		getDeferredWriteLanding: (): Promise<boolean> | null => deferredClipboardWriter.getLanding(),
 		hasPendingServerWrite: (): boolean => deferredClipboardWriter.hasPending(),
 		readLocalClipboard: readLocalClipboardAndSend,
+		onPasteDropped: notifyPasteDropped,
 	});
 
 	/**
@@ -3020,6 +3021,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}, window.location.origin);
 	}
 
+	/** Tells the dashboard that a held paste was dropped, since the session would have pasted what was copied before. */
+	function notifyPasteDropped(): void {
+		const message = 'Nothing was pasted: the clipboard is not ready yet. Paste again in a moment.';
+		console.warn(message);
+		window.postMessage({
+			type: 'fileUpload',
+			payload: { status: 'warning', fileName: 'clipboard-paste', message, code: 'clipboardPasteDropped' },
+		}, window.location.origin);
+	}
+
 	/**
 	 * Sends clipboard content to the server in chunks.
 	 *
@@ -3056,6 +3067,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			skip('not connected', 'clipboardSkipNotConnected');
 			return;
 		}
+		const isNewest = clipboardSync.startSend();
 		const isBinary = data instanceof ArrayBuffer || data instanceof Uint8Array;
 		let dataBytes;
 		if (isBinary) {
@@ -3081,16 +3093,20 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			await sendClipboardChunked(dataBytes, mimeType, {
 				worker: clipboardWorker!,
 				send: (m: string): void => webrtc!.sendDataChannelMessage(m),
-				waitDrain: async (): Promise<true> => {
+				waitDrain: async (): Promise<boolean> => {
 					if (typeof webrtc!.waitForDataChannelDrain === 'function') {
 						await webrtc!.waitForDataChannelDrain(CLIPBOARD_BACKLOG_BYTES);
 					}
-					return true;
+					return isNewest();
 				},
 				chunkRawBytes: Math.min(CLIPBOARD_CHUNK_SIZE,
 					Math.max(1, Math.floor(dcMessageBudget() * 3 / 4))),
 				nextTid: (): number => ++__clipboardTransferCounter,
 			});
+			if (!isNewest()) {
+				skip('a newer copy took its place', 'clipboardSkipReplaced');
+				return;
+			}
 			// A closed channel drops sends quietly, so a mid-transfer death throws nothing.
 			if (!webrtc.dataChannelOpen()) {
 				skip('connection lost during send', 'clipboardSkipSendFailed');

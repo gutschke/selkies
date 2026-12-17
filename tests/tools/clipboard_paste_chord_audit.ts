@@ -10,7 +10,10 @@
  * keeps focus (a copy in another tab, a clipboard tool, a desktop shortcut
  * that does not move focus), and the chord would then paste the value the
  * last focus read sent. So the chord's keydown starts a read of its own and
- * its V waits for it.
+ * its V waits for it, and for every send still under way: on a slow line the
+ * focus read's own can take much longer than the chord's read, which finds
+ * nothing new. A V whose content does not get there in time is dropped, and
+ * the user is told.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -49,6 +52,7 @@ const isKeyboardEvent = (ev: Event): ev is KeyboardEvent => 'code' in ev && 'key
 const page: { activeElement: Pick<Element, 'id' | 'tagName'> | null } = { activeElement: null };
 Object.assign(globalThis, {
     window: {
+        isSecureContext: true,
         addEventListener: (type: string, fn: KeyListener) => listeners.push({ type, fn }),
         removeEventListener: (type: string, fn: KeyListener) => {
             const i = listeners.findIndex((l) => l.type === type && l.fn === fn);
@@ -65,16 +69,18 @@ Object.assign(globalThis, {
 
 /** The clipboard-read state the stand-in permission reports; `null` leaves the Permissions API out. */
 let readPermission: PermissionState | null = null;
+/** What the local clipboard holds. */
+let copied = '';
 Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    get: () => (readPermission === null ? {} : {
+    get: () => (readPermission === null ? { clipboard: { readText: () => Promise.resolve(copied) } } : {
         permissions: {
             query: () => Promise.resolve({ state: readPermission, addEventListener: () => {} }),
         },
     }),
 });
 
-const { createClipboardGestures } = await import(
+const { createClipboardGestures, createClipboardSync, createLocalClipboardSender } = await import(
     '../../web/selkies-web-core/lib/clipboard-sync.ts');
 
 let failed = 0;
@@ -293,6 +299,159 @@ for (const permission of ['granted', 'prompt'] as const) {
     check(`... and its paste event sends nothing (${permission})`, sent.length === 0 && !pastePrevented,
           `sent=${JSON.stringify(sent)} prevented=${pastePrevented}`);
     unwire();
+}
+
+/**
+ * Gestures on the real sender and clipboard state, over a line whose sends end with
+ * the gate they are given: delivered, or lost with the connection where `lost` says so.
+ */
+function session({ isChromium = true }: { isChromium?: boolean } = {}):
+    { line: ReturnType<typeof gate>[]; lost: Set<number>; focus: () => void; dropped: () => number; unwire: () => void } {
+    listeners.length = 0;
+    replayed.length = 0;
+    readPermission = null;
+    const line: ReturnType<typeof gate>[] = [];
+    const lost = new Set<number>();
+    let dropped = 0;
+    const clipboardSync = createClipboardSync({ sendRequest: () => {} });
+    const sendClipboardData = async (data: string | ArrayBuffer, mime?: string, onSkip?: ((reason: string, code: string) => void) | null): Promise<void> => {
+        const n = line.push(gate()) - 1;
+        await line[n].promise;
+        if (lost.has(n)) onSkip?.('connection lost during send', 'clipboardSkipSendFailed');
+        else clipboardSync.markSynced(data, mime);
+    };
+    const gates = { canSync: () => true, canRead: () => true, binaryEnabled: () => false };
+    const sender = createLocalClipboardSender({ ...gates, isChromium, isSharedMode: () => false, sendClipboardData, clipboardSync });
+    const g = createClipboardGestures({
+        ...gates, isChromium, clipboardSync, sendClipboardData, canWrite: () => true,
+        getSendInFlight: sender.getSendInFlight, readLocalClipboard: sender.readAndSend,
+        onPasteDropped: () => { dropped++; },
+    });
+    g.wire();
+    return { line, lost, focus: () => { void sender.readAndSend(); }, dropped: () => dropped, unwire: () => g.unwire() };
+}
+const keys = (): string => replayed.map((e) => `${e.type}:${e.key}`).join(' ');
+const pressPaste = (): void => {
+    press(keyEvent('keydown', 'KeyV'));
+    press(keyEvent('keyup', 'KeyV'));
+    press(keyEvent('keyup', 'ControlLeft', { key: 'Control', ctrlKey: false }));
+};
+const pasteOf = (text: string): StandIn<ClipboardEvent> => standIn<ClipboardEvent>({
+    type: 'paste', clipboardData: { items: [], getData: (t: string) => (t === 'text/plain' ? text : '') }, preventDefault() {},
+});
+/** A paste chord with the paste event an engine other than Chromium sends behind its keydown. */
+const pasteElsewhere = (): void => {
+    pressPaste();
+    for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(pasteOf('a large copy'));
+};
+
+// The focus read's send is still on its way when the chord's own read has found nothing new and ended.
+{
+    copied = 'a large copy';
+    const s = session();
+    s.focus();
+    await settle();
+    pressPaste();
+    await settle();
+    check("a V waits for the focus read's send, which its own read does not repeat",
+          s.line.length === 1 && replayed.length === 0, `sends=${s.line.length} replayed=${keys()}`);
+    s.line[0].release();
+    await settle();
+    check('... and goes out behind it', keys() === 'keydown:v keyup:v keyup:Control' && s.dropped() === 0, keys());
+    s.unwire();
+}
+
+// A send the connection did not outlast leaves the session on the copy before.
+{
+    copied = 'another large copy';
+    const s = session();
+    s.focus();
+    await settle();
+    pressPaste();
+    s.lost.add(0);
+    s.line[0].release();
+    await settle();
+    check('a V whose content was lost with the connection is dropped, its keyups are not',
+          keys() === 'keyup:v keyup:Control', keys());
+    check('... and the user is told once', s.dropped() === 1, `told=${s.dropped()}`);
+    replayed.length = 0;
+    pressPaste();
+    await settle();
+    s.line[1]?.release();
+    await settle();
+    check('... and pasting again sends the content and the V', s.line.length === 2 && keys().startsWith('keydown:v'),
+          `sends=${s.line.length} replayed=${keys()}`);
+    s.unwire();
+}
+
+// Longer than the bound, with the clock a hundred times as fast.
+const realTimeout = globalThis.setTimeout;
+const realNow = performance.now.bind(performance);
+globalThis.setTimeout = standIn<typeof setTimeout>((fn: () => void, ms = 0) => realTimeout(fn, ms / 100));
+performance.now = () => realNow() * 100;
+{
+    copied = 'a copy too large for this line';
+    const s = session();
+    s.focus();
+    await new Promise((r) => realTimeout(r, 20));
+    pressPaste();
+    await new Promise((r) => realTimeout(r, 50));
+    check('a V is still held after 5 s', replayed.length === 0 && s.dropped() === 0, keys());
+    await new Promise((r) => realTimeout(r, 100));
+    check('... and dropped after 10 s, with a word about it', keys() === 'keyup:v keyup:Control' && s.dropped() === 1,
+          `${keys()} told=${s.dropped()}`);
+    s.line[0].release();
+    await new Promise((r) => realTimeout(r, 20));
+    check('... and what arrives later is not pasted by itself', keys() === 'keyup:v keyup:Control', keys());
+    s.unwire();
+}
+
+// Elsewhere a paste repeated after that finds nothing new, while the first is still being sent.
+{
+    const s = session({ isChromium: false });
+    pasteElsewhere();
+    await new Promise((r) => realTimeout(r, 120));
+    const told = s.dropped();
+    replayed.length = 0;
+    pasteElsewhere();
+    await new Promise((r) => realTimeout(r, 50));
+    check('outside Chromium a paste repeated after the bound still waits for the first send',
+          told === 1 && s.line.length === 1 && replayed.length === 0, `told=${told} sends=${s.line.length} replayed=${keys()}`);
+    s.line[0].release();
+    await new Promise((r) => realTimeout(r, 20));
+    check('... and goes out behind it', keys() === 'keydown:v keyup:v keyup:Control', keys());
+    s.unwire();
+}
+globalThis.setTimeout = realTimeout;
+performance.now = realNow;
+
+{
+    const s = session({ isChromium: false });
+    pasteElsewhere();
+    await settle();
+    pasteElsewhere();
+    await new Promise((r) => setTimeout(r, 150));
+    check('outside Chromium a second paste waits for the send of the first', s.line.length === 1 && replayed.length === 0,
+          `sends=${s.line.length} replayed=${keys()}`);
+    s.lost.add(0);
+    s.line[0].release();
+    await settle();
+    check('... whose loss drops both', keys() === 'keyup:v keyup:Control keyup:v keyup:Control' && s.dropped() === 1, keys());
+    pasteElsewhere();
+    await settle();
+    check('... and the next paste sends it again', s.line.length === 2, `sends=${s.line.length}`);
+    s.line[1]?.release();
+    await settle();
+    s.unwire();
+}
+
+// A copy made while a larger one is still being sent.
+{
+    const clipboardSync = createClipboardSync({ sendRequest: () => {} });
+    const older = clipboardSync.startSend();
+    const before = older();
+    const newer = clipboardSync.startSend();
+    check('only the newest send goes on', before && !older() && newer(), `${before} ${older()} ${newer()}`);
 }
 
 process.exit(failed ? 1 : 0);
