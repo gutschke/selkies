@@ -173,6 +173,32 @@ pub fn available() -> bool {
     })
 }
 
+/// Every monitor of Mutter's layout, as placed now.
+pub fn placed() -> Result<Vec<MonitorState>, String> {
+    zbus::block_on(async {
+        let conn = connect().await?;
+        let proxy = Proxy::new(&conn, DISPLAY_CONFIG, DISPLAY_CONFIG_PATH, DISPLAY_CONFIG)
+            .await
+            .map_err(|e| e.to_string())?;
+        let state: CurrentState = proxy
+            .call("GetCurrentState", &())
+            .await
+            .map_err(|e| format!("GetCurrentState: {e}"))?;
+        let mut now = monitors_now(&state);
+        now.retain(|m| m.placed);
+        Ok(now)
+    })
+}
+
+/// The scale of the monitor the logical point (`x`, `y`) lies on, 1 where that is none.
+pub fn scale_at(monitors: &[MonitorState], x: i32, y: i32) -> f64 {
+    monitors
+        .iter()
+        .filter(|m| m.x <= x && m.y <= y)
+        .max_by_key(|m| (m.x, m.y))
+        .map_or(1.0, |m| m.scale)
+}
+
 fn current_mode(modes: &[Mode]) -> Option<&Mode> {
     let flag = |m: &&Mode, key: &str| {
         m.6.get(key)

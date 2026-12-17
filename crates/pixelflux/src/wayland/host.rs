@@ -1410,6 +1410,9 @@ impl HostSession {
         if direct_only && !grow {
             return Err("Mutter's API is driven directly, but no virtual monitor can grow on this host (a capture protocol is offered, or DisplayConfig does not answer)".into());
         }
+        if direct_only {
+            crate::wayland::ibuscaret::follow();
+        }
         if grow {
             println!("[HostCapture] one more display can grow on a portal virtual monitor.");
         }

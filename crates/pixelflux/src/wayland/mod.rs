@@ -23,6 +23,8 @@ pub mod foreign_toplevel;
 pub mod frontend;
 /// Host-capture mode: capture/inject as a client of an external compositor.
 pub mod host;
+/// The text caret of a directly driven Mutter's desktop, as its IBus is told it.
+mod ibuscaret;
 /// Text no key of a directly driven Mutter types, committed through the desktop's IBus.
 pub mod ibuscommit;
 /// KDE client growing, removing, and arranging a nested KWin session's screens.

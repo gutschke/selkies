@@ -59,11 +59,11 @@ use zbus::export::futures_core::Stream;
 use zbus::message::Type;
 use zbus::{Connection, Message, MessageStream, Variant, connection};
 
-const DBUS: &str = "org.freedesktop.DBus";
-const DBUS_PATH: &str = "/org/freedesktop/DBus";
+pub(super) const DBUS: &str = "org.freedesktop.DBus";
+pub(super) const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const PICKER: &str = "org.freedesktop.IBus.Panel.Extension.Emoji";
 const PICKER_PATH: &str = "/org/freedesktop/IBus/Panel/Extension/Emoji";
-const PANEL_IFACE: &str = "org.freedesktop.IBus.Panel";
+pub(super) const PANEL_IFACE: &str = "org.freedesktop.IBus.Panel";
 /// The daemon's stand-in for no context, the first it creates; text sent there is lost.
 const NO_CONTEXT: &str = "/InputContext_1";
 const REMOTE_DESKTOP: &str = "org.gnome.Mutter.RemoteDesktop";
@@ -257,7 +257,7 @@ fn commit_on(desktop: &mut Option<Desktop>, request: &Request) -> Result<(), Fai
 }
 
 /// The end of `what`, unless it is not there by `until`; then it is dropped where it stands.
-fn run<T>(until: Instant, what: impl Future<Output = T>) -> Result<T, Failure> {
+pub(super) fn run<T>(until: Instant, what: impl Future<Output = T>) -> Result<T, Failure> {
     let mut what = std::pin::pin!(what);
     let mut timer = None;
     zbus::block_on(std::future::poll_fn(|cx| {
@@ -286,7 +286,7 @@ fn alarm(left: Duration, waker: Waker) -> mpsc::Sender<()> {
 
 /// Why a text was not sent.
 #[derive(Debug, PartialEq)]
-enum Failure {
+pub(super) enum Failure {
     /// The connection does not answer.
     Broken(String),
     /// The desktop has no place for it now.
@@ -331,23 +331,7 @@ impl Desktop {
         let shell = pid_of(&session, REMOTE_DESKTOP)
             .await
             .map_err(|e| broken("Mutter", e))?;
-        let (file, address) = match std::env::var_os("IBUS_ADDRESS_FILE") {
-            Some(file) => {
-                let file = PathBuf::from(file);
-                let (address, pid) =
-                    address_in(&file).ok_or(Failure::Refused("no IBus runs in the desktop"))?;
-                if !pids_on(&session).await.contains(&pid) {
-                    return Err(Failure::Refused(
-                        "the IBus that left its address is not this desktop's",
-                    ));
-                }
-                (file, address)
-            }
-            None => {
-                let dir = address_dir().ok_or(Failure::Refused("no home directory"))?;
-                address_of(&dir, &pids_on(&session).await).map_err(Failure::Refused)?
-            }
-        };
+        let (file, address) = find(&session).await.map_err(Failure::Refused)?;
         let ibus = IBus::connect(connection::Builder::address(address.as_str())).await?;
         Ok(Self {
             session,
@@ -435,6 +419,20 @@ impl Desk<'_> {
     }
 }
 
+/// Where the daemon of the desktop on `session` left its address, and the address.
+pub(super) async fn find(session: &Connection) -> Result<(PathBuf, String), &'static str> {
+    let Some(file) = std::env::var_os("IBUS_ADDRESS_FILE") else {
+        let dir = address_dir().ok_or("no home directory")?;
+        return address_of(&dir, &pids_on(session).await);
+    };
+    let file = PathBuf::from(file);
+    let (address, pid) = address_in(&file).ok_or("no IBus runs in the desktop")?;
+    if !pids_on(session).await.contains(&pid) {
+        return Err("the IBus that left its address is not this desktop's");
+    }
+    Ok((file, address))
+}
+
 /// The directory IBus daemons leave their addresses in, one file per display.
 fn address_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -445,7 +443,7 @@ fn address_dir() -> Option<PathBuf> {
 }
 
 /// The address `file` holds, and the process ID of the daemon that wrote it.
-fn address_in(file: &Path) -> Option<(String, u32)> {
+pub(super) fn address_in(file: &Path) -> Option<(String, u32)> {
     // Opening a FIFO, and reading it, would wait for who writes to it.
     let file = std::fs::OpenOptions::new()
         .read(true)
