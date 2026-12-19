@@ -706,6 +706,7 @@ pub static SUITES: &[Suite] = &[
             "gnome-scaled",
             "gnome-notify",
             "gnome-grow",
+            "gnome-headless",
             "wayland",
         ],
         name: None,
