@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 
 use zbus::export::futures_core::Stream;
@@ -103,6 +103,21 @@ const MUTTER_METHODS: &[(&str, &[&str])] = &[
     ),
     (MUTTER_SC_SESSION, &["RecordVirtual", "Start", "Stop"]),
 ];
+
+/// Set once this process opens Mutter's own session for a display (`PortalCtl::spawn_mutter`):
+/// from then on the clipboard goes through that session (`mutterclip`), since a Mutter without a
+/// monitor offers no data-control protocol to reach it any other way.
+static MUTTER_DIRECT: AtomicBool = AtomicBool::new(false);
+
+/// Whether sessions go to Mutter's own D-Bus API rather than through xdg-desktop-portal.
+pub fn mutter_direct() -> bool {
+    MUTTER_DIRECT.load(Ordering::Relaxed)
+}
+
+/// Record that this process drives Mutter's own session.
+pub(crate) fn set_mutter_direct() {
+    MUTTER_DIRECT.store(true, Ordering::Relaxed);
+}
 
 /// Whether Mutter's own services on the session bus offer every method a direct session calls;
 /// the error names what is missing, or the step that refused.

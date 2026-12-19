@@ -2839,6 +2839,7 @@ impl PortalCtl {
     /// A grown display's controller on a host with no monitor, where Mutter's own session is
     /// the only one: it carries `devices` as well as the picture.
     fn spawn_mutter(devices: u32) -> Arc<Self> {
+        portal::set_mutter_direct();
         Self::spawn_with(true, devices, true, true)
     }
 
