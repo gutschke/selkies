@@ -3660,6 +3660,70 @@ fn a_request_during_a_pass_outlives_its_realized_read() {
     );
 }
 
+/// A compositor that realizes a size other than the one asked for, as Mutter does for a scaled
+/// virtual monitor, leaves the display asking for the page's size: a later `SETTINGS` without a
+/// size neither aligns what was realized again nor keeps the alignment it turns off, and the
+/// page asking for its size again is no new request.
+#[tokio::test]
+#[ignore = "run by a_cut_the_compositor_makes_is_not_asked_for_again, in a process of its own"]
+async fn a_cut_the_compositor_makes_in_its_process() {
+    if !crate::session_screens::testing::isolated() {
+        return;
+    }
+    crate::settings::install(crate::settings::Settings::parse(
+        &["--wayland=true".to_string()],
+        &|_| None,
+    ));
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(
+        r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"force_aligned_resolution":true,"tabId":"a"}"#,
+    )
+    .await;
+    let capture = rig.primary_capture();
+
+    // Aligned, 2254x1390 asks for 2240x1376; at scale 1.25 the compositor makes 2240x1370 of it.
+    *capture.geometry.lock() = Ok(Some((2240, 1370, 1.25)));
+    rig.service.handle_resize("2254x1390", PRIMARY_DISPLAY).await;
+    sized(&rig);
+    page.say(r#"SETTINGS,{"scaling_dpi":120}"#).await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().all(|c| !c.contains("1360")),
+        "what the compositor realized is not aligned again: {asked:?}"
+    );
+    assert!(
+        asked.iter().any(|c| c.contains("(2240, 1376)")),
+        "the new density is applied at the size the page asked for: {asked:?}"
+    );
+
+    // Alignment off asks for the page's own size again.
+    *capture.geometry.lock() = Ok(Some((2250, 1390, 1.25)));
+    page.say(r#"SETTINGS,{"force_aligned_resolution":false}"#)
+        .await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().any(|c| c.contains("2254x1390")),
+        "alignment off is the page's size, not the aligned one kept: {asked:?}"
+    );
+
+    // The page asking for its size again, now realized as 2250x1390, changes nothing.
+    rig.service.handle_resize("2254x1390", PRIMARY_DISPLAY).await;
+    let asked = sized(&rig);
+    assert!(
+        asked.is_empty(),
+        "a size the page already asked for is no new request: {asked:?}"
+    );
+}
+
+#[test]
+fn a_cut_the_compositor_makes_is_not_asked_for_again() {
+    crate::session_screens::testing::run_isolated(
+        "ws::server_tests::a_cut_the_compositor_makes_in_its_process",
+        &[],
+    );
+}
+
 /// The desktop follows the primary display's page alone, through the shared sanitizer: a
 /// secondary's page and a viewer's ask for nothing, and a value outside the list asks for the
 /// server's own.
