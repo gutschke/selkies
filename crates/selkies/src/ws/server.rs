@@ -1656,10 +1656,11 @@ impl WsService {
             warn!(target: "display", "Client attempted to resize to {resolution} but server is in manual resolution mode. Request ignored.");
             return;
         }
-        let Some((mut w, mut h)) = parse_resize_dims(resolution) else {
+        let Some(asked) = parse_resize_dims(resolution) else {
             error!(target: "display", "Invalid resize request: {resolution}. Ignoring.");
             return;
         };
+        let (mut w, mut h) = asked;
         let lone_wayland = {
             let mut st = self.st.lock();
             let lone = st.displays.len() <= 1;
@@ -1670,13 +1671,13 @@ impl WsService {
             if d.force_aligned_resolution {
                 (w, h) = align_dims_16(w, h);
             }
-            if d.width == w && d.height == h {
+            if d.requested_size() == (w, h) {
+                d.reask(asked, (w, h));
                 debug!(target: "display", "Redundant resize request for {display_id} to {w}x{h}. No action.");
                 return;
             }
             info!(target: "display", "Resize requested for display '{display_id}' with resolution: {w}x{h}");
-            d.width = w;
-            d.height = h;
+            d.ask(asked, (w, h));
             if display_id == PRIMARY_DISPLAY {
                 st.seeds.display_width = w;
                 st.seeds.display_height = h;
@@ -1796,6 +1797,10 @@ impl WsService {
             let mut st = self.st.lock();
             if let Some(d) = st.displays.get_mut(display_id) {
                 if d.laid_out.is_none_or(|laid| laid == (d.width, d.height)) {
+                    let held = (d.width, d.height);
+                    if let Some(r) = d.request.as_mut().filter(|r| r.holds == held) {
+                        r.holds = (w, h);
+                    }
                     d.width = w;
                     d.height = h;
                     d.laid_out = Some((w, h));
@@ -2483,14 +2488,19 @@ impl WsService {
             };
             let old_params = d.video_params();
             let old_dpi = d.scaling_dpi.clone();
+            // A size the payload does not carry is the page's last request, never what was
+            // realized of it, except where the desktop keeps its own geometry.
+            let standing = d.standing().filter(|_| !keeps_geometry);
+            let (from_w, from_h) = standing.map_or((d.width, d.height), |r| r.asked);
             let mut w = target_w
                 .map(|v| v as i32)
                 .filter(|v| *v > 0)
-                .unwrap_or(if d.width > 0 { d.width } else { 1024 });
+                .unwrap_or(if from_w > 0 { from_w } else { 1024 });
             let mut h = target_h
                 .map(|v| v as i32)
                 .filter(|v| *v > 0)
-                .unwrap_or(if d.height > 0 { d.height } else { 768 });
+                .unwrap_or(if from_h > 0 { from_h } else { 768 });
+            let asked = (w, h);
             w -= w % 2;
             h -= h % 2;
             if let Some(v) = s.force_aligned_resolution {
@@ -2508,17 +2518,18 @@ impl WsService {
             if align {
                 (w, h) = align_dims_16(w, h);
             }
-            let resolution_changed = w != d.width || h != d.height;
+            let resolution_changed = (w, h) != standing.map_or((d.width, d.height), |r| r.size);
             let position_changed = s
                 .display_position
                 .as_ref()
                 .is_some_and(|p| *p != d.position);
             if resolution_changed || position_changed {
-                d.width = w;
-                d.height = h;
+                d.ask(asked, (w, h));
                 if let Some(p) = &s.display_position {
                     d.position.clone_from(p);
                 }
+            } else {
+                d.reask(asked, (w, h));
             }
             let mut scale_changed = false;
             if let Some(scale) = s.display_scale
@@ -2641,7 +2652,7 @@ impl WsService {
             let st = self.st.lock();
             (
                 st.layouts.contains_key(did),
-                st.displays.get(did).map(|d| (d.width, d.height)),
+                st.displays.get(did).map(DisplayState::requested_size),
             )
         };
         if did == PRIMARY_DISPLAY || in_layout {
