@@ -1640,7 +1640,10 @@ impl Dispatcher {
             return false;
         };
         let total = text.chars().count();
-        let keysyms = text.chars().filter_map(layout_text_keysym).collect::<Vec<u32>>();
+        let keysyms = text
+            .chars()
+            .filter_map(layout_text_keysym)
+            .collect::<Vec<u32>>();
         let unnamed = total - keysyms.len().min(total);
         let typed = tokio::task::spawn_blocking(move || seat.type_keysyms_mutter(keysyms))
             .await
