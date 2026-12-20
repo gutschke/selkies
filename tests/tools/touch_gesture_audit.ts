@@ -91,6 +91,8 @@ Object.assign(globalThis, {
         getElementById: () => null,
         pointerLockElement: null,
         activeElement: null,
+        fullscreenElement: null,
+        addEventListener() {},
     } satisfies StandIn<Document>,
 });
 
@@ -964,6 +966,81 @@ const placements = (sent: Sent): string[] => sent.filter(([, m]) => m.startsWith
     const moved = travel(sent);
     check('one-finger scroll: trackpad mode keeps moving the pointer',
           n.down + n.up + n.left + n.right === 0 && moved[1] < 0, `${JSON.stringify(n)} moved ${String(moved)}`);
+}
+
+// --- through the listeners attach registers ----------------------------------
+// Chromium on a laptop whose touchpad is the primary pointer exposes no `ontouchstart` on `window`, yet
+// delivers the touchscreen's touches: what the page does with them is what the listeners it attached do.
+
+/** The listeners an Input attached to its overlay, by type, and the overlay, which their touches land on. */
+type Listeners = Map<string, (e: unknown) => void> & { target?: StandIn<HTMLElement> };
+
+/** A page whose overlay records the listeners an Input attaches and the style it sets. */
+function attachedInput(): { input: Input; sent: Sent; on: Listeners; style: Map<string, string> } {
+    const on: Listeners = new Map();
+    const style = new Map<string, string>();
+    const page: StandIn<HTMLElement> = {
+        ...element,
+        style: { setProperty(name: string, value: string) { style.set(name, value); } },
+        nodeType: 1,
+        contains: (node) => node === page,
+        addEventListener(type: string, fn: (e: unknown) => void) { on.set(type, fn); },
+    };
+    on.target = page;
+    const sent: Sent = [];
+    const input = new Input(standIn<HTMLElement>(page), (msg) => sent.push([now, msg]));
+    input.sendMotion = (msg) => sent.push([now, msg]);
+    input.attach_context();
+    sent.length = 0;
+    return { input, sent, on, style };
+}
+
+/** Dispatches a touch event to the listener attached for its type; true where it was canceled. */
+function dispatch(on: Listeners, type: string, changed: Finger[], live: Finger[]): boolean {
+    let canceled = false;
+    on.get(type)?.({
+        type, changedTouches: changed, touches: live, target: on.target, timeStamp: now, cancelable: true,
+        preventDefault() { canceled = true; }, stopPropagation() {},
+    });
+    return canceled;
+}
+
+check('the window of these pages has no ontouchstart', !('ontouchstart' in globalThis.window));
+{
+    const { sent, on } = attachedInput();
+    const t = touch(1, 400, 300);
+    const canceled = dispatch(on, 'touchstart', [t], [t]);
+    advance(900);
+    dispatch(on, 'touchend', [t], []);
+    advance(1000);
+    const right = leftTransitions(sent, 4).map(([, s]) => s).join(',');
+    check('a long press on the touchscreen is a right click, and its touch is the page\'s, not the browser\'s',
+          right === 'down,up' && canceled, `right ${right || 'none'}, touchstart canceled ${canceled}`);
+}
+{
+    const { sent, on } = attachedInput();
+    const at = (d: number): Finger[] => [touch(1, 600 - d / 2, 400), touch(2, 600 + d / 2, 400)];
+    const [a0, b0] = at(100);
+    dispatch(on, 'touchstart', [a0], [a0]);
+    advance(5);
+    dispatch(on, 'touchstart', [b0], [a0, b0]);
+    let canceled = 0;
+    for (let i = 1; i <= 30; i++) {
+        advance(16);
+        const pts = at(100 + 100 * i / 30);
+        if (dispatch(on, 'touchmove', pts, pts)) canceled++;
+    }
+    advance(16);
+    dispatch(on, 'touchend', at(200), []);
+    advance(300);
+    const z = zooms(sent);
+    check('a pinch on the touchscreen zooms the desktop by Ctrl+wheel, and not the browser\'s page',
+          z.in >= 4 && z.wrapped && canceled === 30, `${JSON.stringify(z)}, ${canceled} of 30 moves canceled`);
+}
+{
+    const { style } = attachedInput();
+    check('the stream tells the browser it takes every touch gesture itself',
+          style.get('touch-action') === 'none', `touch-action ${style.get('touch-action') ?? 'unset'}`);
 }
 
 process.exit(failed === 0 ? 0 : 1);
