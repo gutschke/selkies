@@ -3909,7 +3909,9 @@ async fn a_cut_the_compositor_makes_in_its_process() {
 
     // Aligned, 2254x1390 asks for 2240x1376; at scale 1.25 the compositor makes 2240x1370 of it.
     *capture.geometry.lock() = Ok(Some((2240, 1370, 1.25)));
-    rig.service.handle_resize("2254x1390", PRIMARY_DISPLAY).await;
+    rig.service
+        .handle_resize("2254x1390", PRIMARY_DISPLAY)
+        .await;
     sized(&rig);
     page.say(r#"SETTINGS,{"scaling_dpi":120}"#).await;
     let asked = sized(&rig);
@@ -3933,7 +3935,9 @@ async fn a_cut_the_compositor_makes_in_its_process() {
     );
 
     // The page asking for its size again, now realized as 2250x1390, changes nothing.
-    rig.service.handle_resize("2254x1390", PRIMARY_DISPLAY).await;
+    rig.service
+        .handle_resize("2254x1390", PRIMARY_DISPLAY)
+        .await;
     let asked = sized(&rig);
     assert!(
         asked.is_empty(),
