@@ -516,6 +516,42 @@ for (const trackpad of [true, false]) {
     }
 }
 
+{
+    // A drag a second finger joins ends where the dragging finger is: the
+    // pointer that then goes between the fingers must not carry it there.
+    const { input, sent } = makeInput(false);
+    const a0 = touch(1, 200, 200);
+    fire(input, 'touchstart', [a0], [a0]);
+    for (let i = 1; i <= 10; i++) {
+        advance(16);
+        const a = touch(1, 200 + 5 * i, 200);
+        fire(input, 'touchmove', [a], [a]);
+    }
+    advance(16);
+    const a = touch(1, 250, 200), b = touch(2, 450, 400);
+    fire(input, 'touchstart', [b], [a, b]);
+    for (let i = 1; i <= 10; i++) {
+        advance(16);
+        const a2 = touch(1, 250, 200 - 10 * i), b2 = touch(2, 450, 400 - 10 * i);
+        fire(input, 'touchmove', [a2, b2], [a2, b2]);
+    }
+    advance(16);
+    fire(input, 'touchend', [touch(1, 250, 100), touch(2, 450, 300)], []);
+    advance(1000);
+    let held = false, heldAt = '', releasedAt = '';
+    for (const [, msg] of sent) {
+        const p = msg.split(',');
+        if (p[0] !== 'm' && p[0] !== 'm2') continue;
+        const down = (Number(p[3]) & 1) === 1;
+        const at = p[0] === 'm' ? `${p[1]},${p[2]}` : heldAt;
+        if (held && !down && !releasedAt) releasedAt = at;
+        if (down) heldAt = at;
+        held = down;
+    }
+    check('direct touch: a drag a second finger joins is released where the dragging finger is, not between the fingers',
+          releasedAt !== '' && releasedAt === heldAt, `held at ${heldAt}, released at ${releasedAt || 'nowhere'}`);
+}
+
 /** A wheel event as the page receives it. */
 const wheel = (deltaY: number, ctrlKey: boolean, deltaMode = 0): WheelEvent => standIn<WheelEvent>({
     type: 'wheel', deltaY, deltaX: 0, deltaMode, ctrlKey, target: element, preventDefault() {},
