@@ -255,6 +255,8 @@ interface TwoFingerGesture {
     span0: number;
     /** What the gesture turned out to be, null until the fingers moved. */
     kind: 'pinch' | 'scroll' | null;
+    /** Whether the pointer goes to the midpoint once the gesture is one: on a touchscreen, not a trackpad. */
+    place: boolean;
     /** The axis a scroll is held to, null until it is one. */
     rail: 'x' | 'y' | 'xy' | null;
     /** Horizontal scroll travel not yet sent as notches. */
@@ -5524,7 +5526,7 @@ export class Input {
                     }
                     this._isTwoFingerGesture = true; this._activeTouchIdentifier = null;
                     const [a, b] = this._activeTouches.values();
-                    this._twoFingerStart(a.currentX, a.currentY, b.currentX, b.currentY);
+                    this._twoFingerStart(a.currentX, a.currentY, b.currentX, b.currentY, true);
                     // A drag the second finger joins ends here; the finger it leaves never presses again
                     if ((this.buttonMask & 1) === 1) { this.buttonMask &= ~1; this._sendMouseState(); }
                     preventDefault = true;
@@ -5781,13 +5783,16 @@ export class Input {
         }, 50);
     }
 
-    /** Starts a two-finger gesture at two touch points, in client coordinates. */
-    _twoFingerStart(ax: number, ay: number, bx: number, by: number): void {
+    /**
+     * Starts a two-finger gesture at two touch points, in client coordinates.
+     * @param place Whether the pointer goes between the fingers once the gesture is a scroll or a pinch.
+     */
+    _twoFingerStart(ax: number, ay: number, bx: number, by: number, place = false): void {
         const x = (ax + bx) / 2;
         const y = (ay + by) / 2;
         const span = Math.hypot(ax - bx, ay - by);
         this._twoFinger = { x, y, x0: x, y0: y, span, span0: span,
-                            kind: null, rail: null, accX: 0, accY: 0, zoom: 0 };
+                            kind: null, place, rail: null, accX: 0, accY: 0, zoom: 0 };
     }
 
     /**
@@ -5806,6 +5811,12 @@ export class Input {
      *
      * A pinch is Ctrl+wheel (`_sendZoomNotches`), one notch per
      * `PINCH_NOTCH_RATIO` of change in the spacing, the fraction carried.
+     *
+     * On a touchscreen the pointer goes between the fingers as the gesture
+     * becomes one, since the desktop scrolls or zooms whatever is under the
+     * pointer: left where the last tap put it, the wheel would scroll another
+     * window, or switch a browser's tabs over its tab strip. A trackpad's
+     * gesture acts at its pointer, as a touchpad's does.
      */
     _twoFingerMove(ax: number, ay: number, bx: number, by: number): void {
         const g = this._twoFinger;
@@ -5824,6 +5835,10 @@ export class Input {
             } else {
                 g.kind = 'scroll';
                 g.rail = panY >= 2 * panX ? 'y' : (panX >= 2 * panY ? 'x' : 'xy');
+            }
+            if (g.place) {
+                this._calculateTouchCoordinates({ clientX: x, clientY: y });
+                this._sendMouseState();
             }
         }
         if (g.kind === 'pinch') {
