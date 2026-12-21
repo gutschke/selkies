@@ -625,6 +625,23 @@ for (const trackpad of [true, false]) {
           !clickUnderControl && controlRun(sent).up === 1, JSON.stringify(controlRun(sent)));
 }
 
+{
+    // The user presses Control while a touchpad pinch still holds its own: the
+    // pinch's release must not take the user's Control away from the desktop.
+    const { input, sent } = makeInput(false);
+    for (let i = 0; i < 20; i++) {
+        advance(16);
+        input._mouseWheelWrapper(wheel(-100 * Math.log(1.035), true));
+    }
+    advance(16);
+    input._handleKeyDown(standIn<KeyboardEvent>({ type: 'keydown', code: 'ControlLeft', key: 'Control', keyCode: 17,
+                                                  ctrlKey: true, isTrusted: true, preventDefault() {}, stopPropagation() {} }));
+    advance(1000);
+    const c = sent.filter(([, m]) => m === `kd,${CONTROL_L}` || m === `ku,${CONTROL_L}`).map(([, m]) => m.slice(0, 2));
+    check('a Control the user presses during a touchpad pinch stays down after the pinch lets go of its own',
+          c.at(-1) === 'kd', c.join(' '));
+}
+
 // --- trackpad acceleration --------------------------------------------------
 // A finger's travel goes out as it is while it moves slowly, for aiming, and
 // grows with its speed, which is taken from the reports' own timestamps: the
