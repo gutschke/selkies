@@ -593,7 +593,7 @@ const wheel = (deltaY: number, ctrlKey: boolean, deltaMode = 0): WheelEvent => s
 
 // --- a pinch holds Control for the whole gesture ------------------------------
 // Mutter tells a Wayland client which modifiers are down from a snapshot taken
-// when it gets round to each key, not from the key itself, so a Control
+// when it gets around to each key, not from the key itself, so a Control
 // released a millisecond after the wheel it was pressed for is often gone from
 // the snapshot already: the client saw the key go down, yet scrolled the wheel
 // without it. One press before the first notch and one release after the last
@@ -670,12 +670,105 @@ for (const trackpad of [true, false]) {
         input._mouseWheelWrapper(wheel(-100 * Math.log(1.035), true));
     }
     advance(16);
-    input._handleKeyDown(standIn<KeyboardEvent>({ type: 'keydown', code: 'ControlLeft', key: 'Control', keyCode: 17,
-                                                  ctrlKey: true, isTrusted: true, preventDefault() {}, stopPropagation() {} }));
+    input._handleKeyDown(standIn<KeyboardEvent>({
+        type: 'keydown', code: 'ControlLeft', key: 'Control', keyCode: 17, ctrlKey: true, isTrusted: true,
+        preventDefault() {}, stopPropagation() {},
+    }));
     advance(1000);
     const c = sent.filter(([, m]) => m === `kd,${CONTROL_L}` || m === `ku,${CONTROL_L}`).map(([, m]) => m.slice(0, 2));
     check('a Control the user presses during a touchpad pinch stays down after the pinch lets go of its own',
           c.at(-1) === 'kd', c.join(' '));
+}
+
+{
+    // A soft keyboard's key straight after a touchpad pinch: synthetic input
+    // skips the desync release, and the key must still go out without Control.
+    const { input, sent } = makeInput(false);
+    input.setSynth(true);
+    for (let i = 0; i < 20; i++) {
+        advance(16);
+        input._mouseWheelWrapper(wheel(-100 * Math.log(1.035), true));
+    }
+    advance(50);
+    const from = sent.length;
+    const key = (type: string): KeyboardEvent => standIn<KeyboardEvent>({
+        type, code: 'KeyC', key: 'c', keyCode: 67, ctrlKey: false, isTrusted: false,
+        preventDefault() {}, stopPropagation() {},
+    });
+    input._handleKeyDown(key('keydown'));
+    input._handleKeyUp(key('keyup'));
+    let control = false, underControl = false;
+    sent.forEach(([, msg], i) => {
+        if (msg === `ku,${CONTROL_L}`) control = false;
+        if (msg === `kd,${CONTROL_L}`) control = true;
+        if (i >= from && msg.startsWith('kd,') && msg !== `kd,${CONTROL_L}` && control) underControl = true;
+    });
+    check('a soft key straight after a touchpad pinch goes out without Control',
+          !underControl, sent.slice(from).map(([, m]) => m).join(' '));
+}
+
+{
+    // The user taps Control while a touchpad pinch holds its own, and the pinch
+    // goes on: the user's release must not take the pinch's Control away. The
+    // server holds a set of keysyms, so it is modeled as one here.
+    const { input, sent } = makeInput(false);
+    const ctrl = (type: string): KeyboardEvent => standIn<KeyboardEvent>({
+        type, code: 'ControlLeft', key: 'Control', keyCode: 17, ctrlKey: type === 'keydown', isTrusted: true,
+        preventDefault() {}, stopPropagation() {},
+    });
+    const step = (): void => {
+        advance(16);
+        input._mouseWheelWrapper(wheel(-100 * Math.log(1.035), true));
+    };
+    for (let i = 0; i < 20; i++) step();
+    input._handleKeyDown(ctrl('keydown'));
+    advance(16);
+    input._handleKeyUp(ctrl('keyup'));
+    const from = sent.length;
+    for (let i = 0; i < 20; i++) step();
+    advance(1000);
+    let held = false, prev = 0, under = 0, bare = 0;
+    sent.forEach(([, msg], i) => {
+        const p = msg.split(',');
+        if (p[0] === 'kd' && Number(p[1]) === CONTROL_L) held = true;
+        if (p[0] === 'ku' && Number(p[1]) === CONTROL_L) held = false;
+        if (p[0] !== 'm' && p[0] !== 'm2') return;
+        const mask = Number(p[3]);
+        if (i >= from && (mask & 24) && !(prev & 24)) { if (held) under++; else bare++; }
+        prev = mask;
+    });
+    check('a Control the user taps during a touchpad pinch leaves the rest of the pinch zooming',
+          under > 0 && bare === 0 && !held,
+          `${under} under Control, ${bare} without, Control ${held ? 'still held' : 'released'}`);
+}
+
+{
+    // A plain scroll straight after a touchpad pinch, while the pinch still
+    // holds its Control: the scroll must reach the desktop without it.
+    const { input, sent } = makeInput(false);
+    for (let i = 0; i < 20; i++) {
+        advance(16);
+        input._mouseWheelWrapper(wheel(-100 * Math.log(1.035), true));
+    }
+    advance(50);
+    const from = sent.length;
+    for (let i = 0; i < 3; i++) {
+        advance(16);
+        input._mouseWheelWrapper(wheel(100, false, 1));
+    }
+    advance(1000);
+    let control = false, prev = 0, underControl = 0, plain = 0;
+    sent.forEach(([, msg], i) => {
+        const p = msg.split(',');
+        if (p[0] === 'kd' && Number(p[1]) === CONTROL_L) control = true;
+        if (p[0] === 'ku' && Number(p[1]) === CONTROL_L) control = false;
+        if (p[0] !== 'm' && p[0] !== 'm2') return;
+        const mask = Number(p[3]);
+        if (i >= from && (mask & 24) && !(prev & 24)) { if (control) underControl++; else plain++; }
+        prev = mask;
+    });
+    check('a scroll right after a touchpad pinch is a plain scroll, not a zoom',
+          underControl === 0 && plain >= 3, `${plain} plain, ${underControl} under Control`);
 }
 
 // --- trackpad acceleration --------------------------------------------------

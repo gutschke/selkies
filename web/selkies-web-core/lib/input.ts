@@ -2575,7 +2575,10 @@ export class Input {
      * Sends a key press or release, translating keypad keysyms to their main
      * keyboard equivalents, and tracks it in `_keyDownList` so the release
      * sends whatever the press did; a release for a code that is not held is
-     * dropped.
+     * dropped. The server keeps a set of keysyms held, not a count of presses,
+     * so a release whose keysym another held entry still holds (the user's
+     * Control under a pinch's, `_sendZoomNotches`) only forgets its own entry:
+     * sent, it would let go of the other's too.
      * @param keysym
      * @param code Physical `event.code`.
      * @param down
@@ -2597,8 +2600,9 @@ export class Input {
             finalKeysymToSend = this._keyDownList[code];
             delete this._keyDownList[code];
             if (this._newestKey?.code === code) this._trustChordKey(this._newestKey);
+            if (this._keysymHeld(finalKeysymToSend)) return;
         }
-        
+
         this.send((down ? "kd," : "ku,") + finalKeysymToSend);
         if (down) {
             this._noteChordKey(finalKeysymToSend, code);
@@ -3051,6 +3055,7 @@ export class Input {
      * still streams to the remote desktop.
      */
     _handleKeyDown(event: KeyboardEvent): void {
+        if (!event.ctrlKey) this._releaseZoomControl();
         this._noteKeyPress(event);
         if (this._escapeHatch(event)) {
             _stopEvent(event);
@@ -3798,15 +3803,13 @@ export class Input {
     }
 
     /**
-     * True when a key the user holds holds Control: a held Control the page
-     * pressed for a pinch (`_sendZoomNotches`) is no key, and a Ctrl+wheel
+     * True when a key the user holds holds one of the keysyms: the Control the
+     * page pressed for a pinch (`_sendZoomNotches`) is no key, so a Ctrl+wheel
      * under it is the same pinch going on.
      */
-    _keyHoldsControl(): boolean {
+    _userHoldsKeysym(...keysyms: number[]): boolean {
         for (const code in this._keyDownList) {
-            if (code === ZOOM_CONTROL_CODE) continue;
-            const keysym = this._keyDownList[code];
-            if (keysym === KeyTable.XK_Control_L || keysym === KeyTable.XK_Control_R) return true;
+            if (code !== ZOOM_CONTROL_CODE && keysyms.includes(this._keyDownList[code])) return true;
         }
         return false;
     }
@@ -5925,11 +5928,11 @@ export class Input {
      * often already up in the snapshot of its own press, and the client scrolls
      * the notch without it (`meta_wayland_keyboard_handle_event`). The Control
      * is an entry of `_keyDownList`, so the key heartbeat keeps it and the
-     * reset on blur or a hidden page lets it go like any key, and a key or a
-     * press whose event says Control is up releases it first
-     * (`_releaseDesyncedModifiers`); a touch and the end of the steps release
-     * it too (`_releaseZoomControl`).
-     * @param notches
+     * reset on blur or a hidden page lets it go like any key. A key, a press or
+     * a wheel event whose event says Control is up releases it first (a press
+     * through `_releaseDesyncedModifiers`), and so do a touch and the end of
+     * the steps (`_releaseZoomControl`).
+     * @param notches Whole zoom steps, positive to zoom in (wheel up), negative to zoom out.
      */
     _sendZoomNotches(notches: number): void {
         if (notches === 0) return;
@@ -5951,20 +5954,14 @@ export class Input {
     }
 
     /**
-     * Lets go of the Control a pinch holds (`_sendZoomNotches`), if it holds one.
-     * The server keeps a set of keysyms held, not a count of presses, so where a
-     * key the user pressed meanwhile holds the same keysym the release would
-     * take the user's Control away: the hold is only forgotten then, and the
-     * user's own release lets go.
+     * Lets go of the Control a pinch holds (`_sendZoomNotches`), if it holds
+     * one; where the user holds a Control meanwhile, `_sendKeyEvent` only
+     * forgets the pinch's, and the user's own release lets go.
      */
     _releaseZoomControl(): void {
         clearTimeout(this._zoomControlTimer);
         this._zoomControlTimer = undefined;
-        if (!(ZOOM_CONTROL_CODE in this._keyDownList)) return;
-        const shared = Object.entries(this._keyDownList)
-            .some(([code, keysym]) => code !== ZOOM_CONTROL_CODE && keysym === KeyTable.XK_Control_L);
-        if (shared) delete this._keyDownList[ZOOM_CONTROL_CODE];
-        else this._sendKeyEvent(KeyTable.XK_Control_L, ZOOM_CONTROL_CODE, false);
+        this._sendKeyEvent(KeyTable.XK_Control_L, ZOOM_CONTROL_CODE, false);
     }
 
     /**
@@ -6165,11 +6162,15 @@ export class Input {
      * discrete wheel's at its learned one. Line and page mode bypass the
      * classifier, being always a discrete wheel (trackpads report pixels).
      *
-     * A wheel event reporting a Control no held key accounts for (`_keyHoldsControl`) is a
-     * touchpad pinch, which the engines deliver as Ctrl+wheel, and goes to
-     * `_pinchWheel` instead. A macOS wheel's detent bypasses the classifier
-     * too, as one notch (`_isDetentWheel`), and so do a WebKitGTK wheel's
-     * notches, as many as it reports (`_webKitGtkWheelNotches`).
+     * A wheel event reporting a Control no held key accounts for
+     * (`_userHoldsKeysym`) is a touchpad pinch, which the engines deliver as
+     * Ctrl+wheel, and goes to `_pinchWheel` instead. A macOS wheel's detent
+     * bypasses the classifier too, as one notch (`_isDetentWheel`), and so do
+     * a WebKitGTK wheel's notches, as many as it reports
+     * (`_webKitGtkWheelNotches`).
+     *
+     * A wheel event without Control first ends a pinch's hold of it
+     * (`_releaseZoomControl`), so a scroll right after a pinch stays a scroll.
      */
     _mouseWheelWrapper(event: WheelEvent): void {
         // One idle second is longer than any intra-gesture gap (momentum
@@ -6179,7 +6180,8 @@ export class Input {
             this._resetWheelLearning();
         }
         this._lastWheelEventTs = nowTs;
-        if (event.ctrlKey && !this._keyHoldsControl()) {
+        if (!event.ctrlKey) this._releaseZoomControl();
+        if (event.ctrlKey && !this._userHoldsKeysym(KeyTable.XK_Control_L, KeyTable.XK_Control_R)) {
             this._pinchWheel(event);
             event.preventDefault();
             return;
