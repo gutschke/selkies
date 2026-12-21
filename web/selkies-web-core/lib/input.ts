@@ -2031,6 +2031,7 @@ export class Input {
     _assistComposing!: boolean;
     _activeTouches!: Map<number, ActiveTouch>;
     _activeTouchIdentifier!: number | null;
+    _joinedDrag!: { id: number; clientX: number; clientY: number } | null;
     _isTwoFingerGesture!: boolean;
     _twoFinger!: TwoFingerGesture | null;
     _gestureFingers!: number;
@@ -2267,6 +2268,8 @@ export class Input {
 
         this._activeTouches = new Map();
         this._activeTouchIdentifier = null;
+        /** A direct-touch drag a second finger joined, its button still held, and where its finger was then (`_endTouchDrag`); else null. */
+        this._joinedDrag = null;
         this._isTwoFingerGesture = false;
         /** The scroll or pinch in progress (`_twoFingerStart`): two fingers in either touch mode, or one under `setTouchScrollMode`; else null. */
         this._twoFinger = null;
@@ -2953,6 +2956,7 @@ export class Input {
     _resetPointerState(): void {
         if (this._activeTouches) this._activeTouches.clear();
         this._activeTouchIdentifier = null;
+        this._joinedDrag = null;
         this._isTwoFingerGesture = false;
         this._twoFinger = null;
         this._gestureFingers = 0;
@@ -5477,8 +5481,11 @@ export class Input {
     /**
      * Direct touch: a tap clicks at the touch point, a drag beyond the tap
      * threshold holds the left button, a long press right-clicks, two fingers
-     * scroll or pinch (`_twoFingerMove`), and a third finger releases
-     * everything. Under `setTouchScrollMode` a drag scrolls instead: the
+     * scroll or pinch with the pointer between them (`_twoFingerMove`), and a
+     * third finger releases everything. A drag that more fingers join ends
+     * where its own finger is (`_endTouchDrag`), not at the page's pointer
+     * position, which already follows the finger that just landed. Under
+     * `setTouchScrollMode` a drag scrolls instead: the
      * pointer goes once to where the finger landed, for the scroll to reach
      * the window there, and the finger's travel runs through the two-finger
      * scroll with both points on it, which can never read as a pinch. A finger
@@ -5557,20 +5564,18 @@ export class Input {
                     }
                     const dragging = this._activeTouchIdentifier === null ? undefined
                         : this._activeTouches.get(this._activeTouchIdentifier);
-                    this._isTwoFingerGesture = true; this._activeTouchIdentifier = null;
+                    if ((this.buttonMask & 1) === 1 && dragging) {
+                        this._joinedDrag = { id: dragging.identifier, clientX: dragging.currentX, clientY: dragging.currentY };
+                    }
+                    this._activeTouchIdentifier = null;
+                    this._isTwoFingerGesture = true;
                     const [a, b] = this._activeTouches.values();
                     this._twoFingerStart(a.currentX, a.currentY, b.currentX, b.currentY, true);
-                    // A drag the second finger joins ends where its finger is; the finger it leaves never presses again
-                    if ((this.buttonMask & 1) === 1) {
-                        if (dragging) this._calculateTouchCoordinates({ clientX: dragging.currentX, clientY: dragging.currentY });
-                        this.buttonMask &= ~1; this._sendMouseState();
-                    }
                     preventDefault = true;
                 } else if (touchCount > 2) {
                     if (this._isTwoFingerGesture) this._isTwoFingerGesture = false;
-                    if (this._activeTouchIdentifier !== null) {
-                        this.buttonMask &= ~1; this._sendMouseState(); this._activeTouchIdentifier = null;
-                    }
+                    this._endTouchDrag();
+                    this._activeTouchIdentifier = null;
                 }
                 if (touchCount !== 1) { this._longPressTouchIdentifier = null; }
             }
@@ -5662,6 +5667,7 @@ export class Input {
                 // ends at the edge. What the page saw last is where the finger was.
                 if (!cancelled) { startData.currentX = endedTouch.clientX; startData.currentY = endedTouch.clientY; }
                 const lastSeen = { clientX: startData.currentX, clientY: startData.currentY };
+                if (identifier === this._joinedDrag?.id) this._endTouchDrag();
                 const duration = now - startData.startTime;
                 const deltaX = startData.currentX - startData.startX;
                 const deltaY = startData.currentY - startData.startY;
@@ -5710,7 +5716,10 @@ export class Input {
                     if (this._longPressTimer) clearTimeout(this._longPressTimer);
                     this._longPressTimer = null; this._longPressTouchIdentifier = null;
                 }
-                if (remainingTouchCount === 1 && this._gestureFingers === 1 && !this._gestureLost) {
+                if (remainingTouchCount === 1 && this._joinedDrag !== null) {
+                    this._activeTouchIdentifier = this._joinedDrag.id;
+                    this._joinedDrag = null;
+                } else if (remainingTouchCount === 1 && this._gestureFingers === 1 && !this._gestureLost) {
                     const [newSingleTouchID] = this._activeTouches.keys();
                     if (this._longPressTouchIdentifier !== newSingleTouchID) {
                         if (this._longPressTimer) clearTimeout(this._longPressTimer);
@@ -5820,6 +5829,28 @@ export class Input {
     }
 
     /**
+     * Releases a direct-touch drag that more fingers joined, where the drag
+     * last held the pointer: the page's pointer position has since followed
+     * the finger that landed. Such a drag stays held (`_joinedDrag`) until the
+     * fingers become a scroll or a pinch, which moves the pointer between
+     * them, or its own finger lifts, so a finger brushing the glass mid-drag
+     * neither drops what the drag carries nor restarts it; a third finger ends
+     * it at once.
+     */
+    _endTouchDrag(): void {
+        let at = this._joinedDrag;
+        this._joinedDrag = null;
+        if (!at && this._activeTouchIdentifier !== null) {
+            const dragging = this._activeTouches.get(this._activeTouchIdentifier);
+            if (dragging) at = { id: dragging.identifier, clientX: dragging.currentX, clientY: dragging.currentY };
+        }
+        if (!at || (this.buttonMask & 1) !== 1) return;
+        this._calculateTouchCoordinates(at);
+        this.buttonMask &= ~1;
+        this._sendMouseState();
+    }
+
+    /**
      * Starts a two-finger gesture at two touch points, in client coordinates.
      * @param place Whether the pointer goes between the fingers once the gesture is a scroll or a pinch.
      */
@@ -5873,6 +5904,7 @@ export class Input {
                 g.rail = panY >= 2 * panX ? 'y' : (panX >= 2 * panY ? 'x' : 'xy');
             }
             if (g.place) {
+                this._endTouchDrag();
                 this._calculateTouchCoordinates({ clientX: x, clientY: y });
                 this._sendMouseState();
             }
@@ -7155,6 +7187,7 @@ export class Input {
         this.resetKeyboard();
         this._activeTouches.clear();
         this._activeTouchIdentifier = null;
+        this._joinedDrag = null;
         this._isTwoFingerGesture = false;
         clearTimeout(this._trackpadReleaseTimer);
         this._trackpadReleaseTimer = null;
