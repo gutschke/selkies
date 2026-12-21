@@ -1241,4 +1241,56 @@ for (const fingers of [2, 3]) {
           c.right === 'down,up' && c.left === '' && c.rightAt === landed + 750, `right ${c.right} at ${c.rightAt === undefined ? '-' : c.rightAt - landed} ms, left ${c.left}`);
 }
 
+// --- a two-finger gesture acts where the fingers are ---------------------------
+
+/** Where the last absolute pointer message before the first wheel click put the pointer, as `x,y`. */
+function pointerAtFirstClick(sent: Sent): string {
+    let at = 'nowhere';
+    let prev = 0;
+    for (const [, msg] of sent) {
+        const p = msg.split(',');
+        if (p[0] === 'm') at = `${p[1]},${p[2]}`;
+        if (p[0] !== 'm' && p[0] !== 'm2') continue;
+        const mask = Number(p[3]);
+        if ((mask & 24) !== 0 && (prev & 24) === 0) return at;
+        prev = mask;
+    }
+    return 'no click';
+}
+
+{
+    // Where the desktop takes a tap at the gestures' midpoint (600, 400), the pinch's center.
+    const { input: tapper, sent: tapped } = makeInput(false);
+    fire(tapper, 'touchstart', [touch(1, 600, 400)], [touch(1, 600, 400)]);
+    advance(40);
+    fire(tapper, 'touchend', [touch(1, 600, 400)], []);
+    advance(300);
+    const center = tapped.find(([, m]) => m.startsWith('m,'))?.[1].split(',').slice(1, 3).join(',') ?? 'none';
+    const away = (input: Input): void => {
+        fire(input, 'touchstart', [touch(9, 100, 100)], [touch(9, 100, 100)]);
+        advance(40);
+        fire(input, 'touchend', [touch(9, 100, 100)], []);
+        advance(1000);
+    };
+    {
+        const { input, sent } = makeInput(false);
+        away(input);
+        sent.length = 0;
+        pinch(input, 100, 200, 30);
+        const at = pointerAtFirstClick(sent);
+        check('direct touch: a pinch zooms with the pointer between the fingers, not where the last tap left it',
+              at === center, `${at}, center ${center}`);
+    }
+    {
+        const { input, sent } = makeInput(false);
+        away(input);
+        sent.length = 0;
+        swipe(input, 0, -200, 40, 550, 400);
+        const at = pointerAtFirstClick(sent);
+        check('direct touch: a two-finger scroll scrolls with the pointer between the fingers',
+              at !== 'nowhere' && at !== 'no click' && at.split(',')[0] === center.split(',')[0],
+              `${at}, center ${center}`);
+    }
+}
+
 process.exit(failed === 0 ? 0 : 1);
