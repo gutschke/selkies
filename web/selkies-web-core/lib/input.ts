@@ -5945,13 +5945,21 @@ export class Input {
         }
     }
 
-    /** Lets go of the Control a pinch holds (`_sendZoomNotches`), if it holds one. */
+    /**
+     * Lets go of the Control a pinch holds (`_sendZoomNotches`), if it holds one.
+     * The server keeps a set of keysyms held, not a count of presses, so where a
+     * key the user pressed meanwhile holds the same keysym the release would
+     * take the user's Control away: the hold is only forgotten then, and the
+     * user's own release lets go.
+     */
     _releaseZoomControl(): void {
         clearTimeout(this._zoomControlTimer);
         this._zoomControlTimer = undefined;
-        if (ZOOM_CONTROL_CODE in this._keyDownList) {
-            this._sendKeyEvent(KeyTable.XK_Control_L, ZOOM_CONTROL_CODE, false);
-        }
+        if (!(ZOOM_CONTROL_CODE in this._keyDownList)) return;
+        const shared = Object.entries(this._keyDownList)
+            .some(([code, keysym]) => code !== ZOOM_CONTROL_CODE && keysym === KeyTable.XK_Control_L);
+        if (shared) delete this._keyDownList[ZOOM_CONTROL_CODE];
+        else this._sendKeyEvent(KeyTable.XK_Control_L, ZOOM_CONTROL_CODE, false);
     }
 
     /**
