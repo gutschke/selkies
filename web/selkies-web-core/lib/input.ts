@@ -5552,11 +5552,16 @@ export class Input {
                     if (!this.use_browser_cursors) {
                         this.cursorDiv.style.visibility = 'hidden';
                     }
+                    const dragging = this._activeTouchIdentifier === null ? undefined
+                        : this._activeTouches.get(this._activeTouchIdentifier);
                     this._isTwoFingerGesture = true; this._activeTouchIdentifier = null;
                     const [a, b] = this._activeTouches.values();
                     this._twoFingerStart(a.currentX, a.currentY, b.currentX, b.currentY, true);
-                    // A drag the second finger joins ends here; the finger it leaves never presses again
-                    if ((this.buttonMask & 1) === 1) { this.buttonMask &= ~1; this._sendMouseState(); }
+                    // A drag the second finger joins ends where its finger is; the finger it leaves never presses again
+                    if ((this.buttonMask & 1) === 1) {
+                        if (dragging) this._calculateTouchCoordinates({ clientX: dragging.currentX, clientY: dragging.currentY });
+                        this.buttonMask &= ~1; this._sendMouseState();
+                    }
                     preventDefault = true;
                 } else if (touchCount > 2) {
                     if (this._isTwoFingerGesture) this._isTwoFingerGesture = false;
