@@ -568,6 +568,17 @@ const TWO_FINGER_SLOP_PX = 10;
 const PINCH_NOTCH_RATIO = 1.14;
 
 /**
+ * How long the Control a pinch holds outlives its last notch, in ms. A
+ * touchpad pinch reaches a page as Ctrl+wheel steps with no end it can see,
+ * so its Control is let go once the steps stop; a touchscreen pinch lets go
+ * as its fingers lift.
+ */
+const ZOOM_CONTROL_IDLE_MS = 200;
+
+/** The `_keyDownList` entry of the Control a pinch holds, a code no key has. */
+const ZOOM_CONTROL_CODE = 'ZoomControl';
+
+/**
  * Largest pixel `deltaY` of one wheel event that is taken as a step of a
  * touchpad pinch rather than a wheel notch turned under a Control the page
  * never saw: Chromium sends a pinch as -100 ln(scale) per step, under 40 for
@@ -1997,6 +2008,8 @@ export class Input {
     _KEY_HEARTBEAT_INTERVAL!: number;
     _altGrArmed!: boolean;
     _altGrTimeout!: ReturnType<typeof setTimeout> | null;
+    /** Lets go of the Control a pinch holds once its steps stop (`_sendZoomNotches`). */
+    _zoomControlTimer: ReturnType<typeof setTimeout> | undefined;
     _altGrCtrlTime!: number;
     _isSynth!: boolean;
     _altKeysymByCode!: Map<string, number | null>;
@@ -3784,6 +3797,20 @@ export class Input {
         return true;
     }
 
+    /**
+     * True when a key the user holds holds Control: a held Control the page
+     * pressed for a pinch (`_sendZoomNotches`) is no key, and a Ctrl+wheel
+     * under it is the same pinch going on.
+     */
+    _keyHoldsControl(): boolean {
+        for (const code in this._keyDownList) {
+            if (code === ZOOM_CONTROL_CODE) continue;
+            const keysym = this._keyDownList[code];
+            if (keysym === KeyTable.XK_Control_L || keysym === KeyTable.XK_Control_R) return true;
+        }
+        return false;
+    }
+
     /** True when any of the given keysyms is currently held server-side. */
     _keysymHeld(...keysyms: number[]): boolean {
         for (const code in this._keyDownList) {
@@ -5463,6 +5490,7 @@ export class Input {
      * path sends nothing, so there the stylus is a finger on the trackpad.
      */
     _handleTouchEvent(event: TouchEvent): void {
+        if (event.type === 'touchstart' || event.touches.length === 0) this._releaseZoomControl();
         if (this._trackpadMode) {
             this._handleTrackpadEvent(event);
             return;
@@ -5881,23 +5909,49 @@ export class Input {
 
     /**
      * Sends zoom notches the way a desktop application reads a pinch, as
-     * Ctrl+wheel; positive zooms in. Control goes down and up around the
-     * clicks unless the page already holds it, since a pinch comes with no
-     * key of its own.
+     * Ctrl+wheel; positive zooms in. A pinch comes with no key of its own, so
+     * unless the page already holds Control it presses one before the first
+     * notch and holds it for the rest of the gesture.
+     *
+     * Holding it, rather than pressing and releasing it around each notch, is
+     * what makes the notches zoom under mutter: it sends a Wayland client the
+     * modifiers from a snapshot of its keyboard taken as it handles each key,
+     * not from the key, so a Control released a millisecond after its notch is
+     * often already up in the snapshot of its own press, and the client scrolls
+     * the notch without it (`meta_wayland_keyboard_handle_event`). The Control
+     * is an entry of `_keyDownList`, so the key heartbeat keeps it and the
+     * reset on blur or a hidden page lets it go like any key, and a key or a
+     * press whose event says Control is up releases it first
+     * (`_releaseDesyncedModifiers`); a touch and the end of the steps release
+     * it too (`_releaseZoomControl`).
      * @param notches
      */
     _sendZoomNotches(notches: number): void {
         if (notches === 0) return;
         const control = KeyTable.XK_Control_L;
-        const wrap = !this._keysymHeld(control, KeyTable.XK_Control_R);
-        if (wrap) this.send('kd,' + control);
+        const ours = ZOOM_CONTROL_CODE in this._keyDownList;
+        if (!ours && !this._keysymHeld(control, KeyTable.XK_Control_R)) {
+            this._sendKeyEvent(control, ZOOM_CONTROL_CODE, true);
+        }
         let left = Math.abs(notches);
         while (left > 0) {
             const burst = Math.min(left, this._scrollMagnitude);
             this._triggerMouseWheel(notches > 0 ? 'up' : 'down', burst);
             left -= burst;
         }
-        if (wrap) this.send('ku,' + control);
+        if (ZOOM_CONTROL_CODE in this._keyDownList) {
+            clearTimeout(this._zoomControlTimer);
+            this._zoomControlTimer = setTimeout(() => this._releaseZoomControl(), ZOOM_CONTROL_IDLE_MS);
+        }
+    }
+
+    /** Lets go of the Control a pinch holds (`_sendZoomNotches`), if it holds one. */
+    _releaseZoomControl(): void {
+        clearTimeout(this._zoomControlTimer);
+        this._zoomControlTimer = undefined;
+        if (ZOOM_CONTROL_CODE in this._keyDownList) {
+            this._sendKeyEvent(KeyTable.XK_Control_L, ZOOM_CONTROL_CODE, false);
+        }
     }
 
     /**
@@ -6098,7 +6152,7 @@ export class Input {
      * discrete wheel's at its learned one. Line and page mode bypass the
      * classifier, being always a discrete wheel (trackpads report pixels).
      *
-     * A wheel event reporting a Control no held key accounts for is a
+     * A wheel event reporting a Control no held key accounts for (`_keyHoldsControl`) is a
      * touchpad pinch, which the engines deliver as Ctrl+wheel, and goes to
      * `_pinchWheel` instead. A macOS wheel's detent bypasses the classifier
      * too, as one notch (`_isDetentWheel`), and so do a WebKitGTK wheel's
@@ -6112,7 +6166,7 @@ export class Input {
             this._resetWheelLearning();
         }
         this._lastWheelEventTs = nowTs;
-        if (event.ctrlKey && !this._keysymHeld(KeyTable.XK_Control_L, KeyTable.XK_Control_R)) {
+        if (event.ctrlKey && !this._keyHoldsControl()) {
             this._pinchWheel(event);
             event.preventDefault();
             return;
