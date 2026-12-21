@@ -2018,8 +2018,9 @@ export class Input {
     _activeTouchIdentifier!: number | null;
     _isTwoFingerGesture!: boolean;
     _twoFinger!: TwoFingerGesture | null;
+    _gestureFingers!: number;
+    _gestureLost!: boolean;
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
-    _TAP_MAX_DURATION!: number;
     _touchScrollMode!: boolean;
     _trackpadMode!: boolean;
     _trackpadTouches!: Map<number, TrackpadTouch>;
@@ -2254,9 +2255,16 @@ export class Input {
         this._isTwoFingerGesture = false;
         /** The scroll or pinch in progress (`_twoFingerStart`): two fingers in either touch mode, or one under `setTouchScrollMode`; else null. */
         this._twoFinger = null;
+        /**
+         * The most fingers down at once in the direct touch under way, from its first finger down to its last up.
+         * From the second finger on, no finger of it presses the left button or long-presses: browsers end a
+         * multi-finger touch with one touchend per finger, so the finger still down after the first lift is
+         * the gesture's, not a new touch.
+         */
+        this._gestureFingers = 0;
+        /** Whether the browser cancelled the finger the direct touch under way belonged to: it sends nothing more until every finger is up. */
+        this._gestureLost = false;
         this._TAP_THRESHOLD_DISTANCE_SQ = 10*10;
-        /** How long a finger that shared the screen with another may stay down and still tap, in milliseconds. */
-        this._TAP_MAX_DURATION = 250;
         /** Whether a one-finger drag in direct touch scrolls rather than drags (`setTouchScrollMode`). */
         this._touchScrollMode = false;
         this._trackpadMode = false;
@@ -2928,6 +2936,8 @@ export class Input {
         this._activeTouchIdentifier = null;
         this._isTwoFingerGesture = false;
         this._twoFinger = null;
+        this._gestureFingers = 0;
+        this._gestureLost = false;
         if (this._longPressTimer) {
             clearTimeout(this._longPressTimer);
             this._longPressTimer = null;
@@ -5471,6 +5481,10 @@ export class Input {
 
         if (type === 'touchstart') {
             this._forgetLiftedTouches(this._activeTouches, event);
+            if (this._activeTouches.size === 0) {
+                this._gestureFingers = 0;
+                this._gestureLost = false;
+            }
             if (!this.use_browser_cursors) {
                 this.cursorDiv.style.display = 'block';
             }
@@ -5489,6 +5503,7 @@ export class Input {
                 }
             }
             const touchCount = this._activeTouches.size;
+            this._gestureFingers = Math.max(this._gestureFingers, touchCount);
             if (touchCount > 1) {
                 for (const shared of this._activeTouches.values()) shared.shared = true;
             }
@@ -5510,7 +5525,8 @@ export class Input {
                     this._isTwoFingerGesture = true; this._activeTouchIdentifier = null;
                     const [a, b] = this._activeTouches.values();
                     this._twoFingerStart(a.currentX, a.currentY, b.currentX, b.currentY);
-                    if ((this.buttonMask & 1) === 1) this.buttonMask &= ~1;
+                    // A drag the second finger joins ends here; the finger it leaves never presses again
+                    if ((this.buttonMask & 1) === 1) { this.buttonMask &= ~1; this._sendMouseState(); }
                     preventDefault = true;
                 } else if (touchCount > 2) {
                     if (this._isTwoFingerGesture) this._isTwoFingerGesture = false;
@@ -5537,7 +5553,9 @@ export class Input {
                 }
             }
         }
-        if (this._isTwoFingerGesture && this._activeTouches.size === 2) {
+        if (this._gestureLost && this._activeTouches.size > 0) {
+            preventDefault = true;
+        } else if (this._isTwoFingerGesture && this._activeTouches.size === 2) {
             preventDefault = true;
             const [a, b] = this._activeTouches.values();
             this._twoFingerMove(a.currentX, a.currentY, b.currentX, b.currentY);
@@ -5551,6 +5569,9 @@ export class Input {
                     this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY }); this._sendMouseState();
                 }
                 activeTouchMoved = true; preventDefault = true;
+            } else if (this._activeTouchIdentifier === null && this._gestureFingers > 1 && !this._touchScrollMode) {
+                // The finger a pinch, a scroll or a multi-finger tap leaves behind is that gesture's to the end
+                preventDefault = true;
             } else if (this._activeTouchIdentifier === null && !touchData.longPressCompleted) {
                 const dx = touchData.currentX - touchData.startX;
                 const dy = touchData.currentY - touchData.startY;
@@ -5577,12 +5598,20 @@ export class Input {
              preventDefault = true;
         } else if (type === 'touchend' || type === 'touchcancel') {
             const endedTouches = event.changedTouches;
+            const cancelled = type === 'touchcancel';
             let swipeDetected = false;
             for (let i = 0; i < endedTouches.length; i++) {
                 const endedTouch = endedTouches[i];
                 const identifier = endedTouch.identifier;
                 const startData = this._activeTouches.get(identifier);
                 if (!startData) continue;
+                if (cancelled && this._palmCancelled(identifier)) {
+                    preventDefault = true; continue;
+                }
+                if (cancelled && (this._gestureFingers === 1 || identifier === this._activeTouchIdentifier ||
+                                  identifier === this._longPressTouchIdentifier)) {
+                    this._gestureLost = true;
+                }
                 if (this._longPressTimer && identifier === this._longPressTouchIdentifier) {
                     clearTimeout(this._longPressTimer); this._longPressTimer = null;
                 }
@@ -5591,19 +5620,22 @@ export class Input {
                     if (identifier === this._longPressTouchIdentifier) this._longPressTouchIdentifier = null;
                     preventDefault = true; continue;
                 }
-                startData.currentX = endedTouch.clientX; startData.currentY = endedTouch.clientY;
+                // A cancelled touch did not lift where the browser last reports it: an edge swipe it took
+                // ends at the edge. What the page saw last is where the finger was.
+                if (!cancelled) { startData.currentX = endedTouch.clientX; startData.currentY = endedTouch.clientY; }
+                const lastSeen = { clientX: startData.currentX, clientY: startData.currentY };
                 const duration = now - startData.startTime;
                 const deltaX = startData.currentX - startData.startX;
                 const deltaY = startData.currentY - startData.startY;
                 const deltaDistSq = deltaX * deltaX + deltaY * deltaY;
                 if (this._isTwoFingerGesture) {
                     // Two-finger scrolling is handled above.
-                } else if (!swipeDetected && this._activeTouchIdentifier === null && this._activeTouches.size === 1 && this._activeTouches.has(identifier)) {
+                } else if (!swipeDetected && !cancelled && this._gestureFingers === 1 && !this._gestureLost &&
+                           this._activeTouchIdentifier === null && this._activeTouches.size === 1 && this._activeTouches.has(identifier)) {
                     // A lone finger lifted where it touched, short of the long press, is a tap however
-                    // long it rested, as on a phone's or a tablet's own controls. One a pinch or a
-                    // scroll left behind rested through the gesture, and taps only within a quick tap
-                    const tapMs = startData.shared ? this._TAP_MAX_DURATION : LONG_PRESS_MS;
-                    if (duration < tapMs && deltaDistSq < TAP_THRESHOLD_DISTANCE_SQ_LOGICAL) {
+                    // long it rested, as on a phone's or a tablet's own controls. A finger that ever
+                    // shared the gesture with another never taps (`_gestureFingers`), nor a cancelled one
+                    if (duration < LONG_PRESS_MS && deltaDistSq < TAP_THRESHOLD_DISTANCE_SQ_LOGICAL) {
                         this._calculateTouchCoordinates(endedTouch); this.buttonMask |= 1; this._sendMouseState(); preventDefault = true;
                         setTimeout((): void => { this.buttonMask &= ~1; this._sendMouseState(); }, 10);
                     } else if (identifier === this._longPressTouchIdentifier && now - this._longPressSince >= LONG_PRESS_MS &&
@@ -5614,7 +5646,7 @@ export class Input {
                     if (this._twoFinger) {
                         this._twoFinger = null;
                     } else {
-                        this._calculateTouchCoordinates(endedTouch); this.buttonMask &= ~1; this._sendMouseState();
+                        this._calculateTouchCoordinates(lastSeen); this.buttonMask &= ~1; this._sendMouseState();
                     }
                     this._activeTouchIdentifier = null; preventDefault = true;
                 }
@@ -5640,7 +5672,7 @@ export class Input {
                     if (this._longPressTimer) clearTimeout(this._longPressTimer);
                     this._longPressTimer = null; this._longPressTouchIdentifier = null;
                 }
-                if (remainingTouchCount === 1) {
+                if (remainingTouchCount === 1 && this._gestureFingers === 1 && !this._gestureLost) {
                     const [newSingleTouchID] = this._activeTouches.keys();
                     if (this._longPressTouchIdentifier !== newSingleTouchID) {
                         if (this._longPressTimer) clearTimeout(this._longPressTimer);
@@ -5649,10 +5681,10 @@ export class Input {
                         if (newTouchData && !newTouchData.longPressCompleted) {
                             const pseudoTouch = { clientX: newTouchData.currentX, clientY: newTouchData.currentY, identifier: newSingleTouchID };
                             this._calculateTouchCoordinates(pseudoTouch);
-                            this._armLongPress(newSingleTouchID, now);
+                            this._armLongPress(newSingleTouchID, newTouchData.startTime);
                         }
                     }
-                } else if (remainingTouchCount !== 1) {
+                } else {
                      if (this._longPressTimer) clearTimeout(this._longPressTimer);
                      this._longPressTimer = null; this._longPressTouchIdentifier = null;
                 }
@@ -5664,8 +5696,39 @@ export class Input {
     }
 
     /**
+     * Treats the touch `identifier`, which the browser cancelled, as one that never landed, where
+     * it is a second finger cancelled before the two did anything: a palm the system rejects
+     * arrives as a touch and its cancel, and the finger beside it taps or long-presses as if alone,
+     * timed from its own landing. Returns whether it did; any other cancel is the caller's.
+     * @param identifier
+     * @returns
+     */
+    _palmCancelled(identifier: number): boolean {
+        if (this._gestureFingers !== 2 || this._activeTouches.size !== 2 || identifier === this._activeTouchIdentifier) return false;
+        if (this._twoFinger && this._twoFinger.kind !== null) return false;
+        for (const t of this._activeTouches.values()) {
+            const dx = t.currentX - t.startX;
+            const dy = t.currentY - t.startY;
+            if (dx * dx + dy * dy >= this._TAP_THRESHOLD_DISTANCE_SQ) return false;
+        }
+        this._activeTouches.delete(identifier);
+        const [[id, rest]] = this._activeTouches;
+        rest.shared = false;
+        this._gestureFingers = 1;
+        this._isTwoFingerGesture = false;
+        this._twoFinger = null;
+        if (!this.use_browser_cursors) this.cursorDiv.style.visibility = 'visible';
+        if (!rest.longPressCompleted) {
+            this._calculateTouchCoordinates({ clientX: rest.currentX, clientY: rest.currentY });
+            this._armLongPress(id, rest.startTime);
+        }
+        return true;
+    }
+
+    /**
      * Arms the long press of the lone touch `identifier`, resting since `since` (an event
-     * timestamp), to right-click at the pointer's current position.
+     * timestamp), to right-click at the pointer's current position `LONG_PRESS_MS` after `since`:
+     * a finger left alone by a palm the browser cancelled has been resting since it landed.
      *
      * The timer only knows the page's clock. A main thread busy past it runs the timer late, and
      * the browser hands the page a lift made meanwhile only once the thread is free again, after
@@ -5691,7 +5754,8 @@ export class Input {
                 }
                 const touchData = this._activeTouches.get(identifier);
                 if (!touchData || touchData.longPressCompleted || this._longPressTouchIdentifier !== identifier ||
-                    this._activeTouches.size !== 1 || this._isTwoFingerGesture || this._activeTouchIdentifier !== null) return;
+                    this._activeTouches.size !== 1 || this._isTwoFingerGesture || this._activeTouchIdentifier !== null ||
+                    this._gestureFingers > 1 || this._gestureLost) return;
                 const dx = touchData.currentX - touchData.startX;
                 const dy = touchData.currentY - touchData.startY;
                 if (dx * dx + dy * dy >= LONG_PRESS_MAX_MOVEMENT_SQ) return;
@@ -5702,7 +5766,7 @@ export class Input {
             }, ms);
         };
         if (this._longPressTimer) clearTimeout(this._longPressTimer);
-        wait(LONG_PRESS_MS - LONG_PRESS_SETTLE_MS, false);
+        wait(Math.max(0, LONG_PRESS_MS - LONG_PRESS_SETTLE_MS - Math.max(0, performance.now() - since)), false);
     }
 
     /** Clicks the right button at the pointer, the long press of a touch. */
