@@ -555,6 +555,76 @@ const wheel = (deltaY: number, ctrlKey: boolean, deltaMode = 0): WheelEvent => s
           keys === 0 && n.down >= 1, `keys=${keys} ${JSON.stringify(n)}`);
 }
 
+// --- a pinch holds Control for the whole gesture ------------------------------
+// Mutter tells a Wayland client which modifiers are down from a snapshot taken
+// when it gets round to each key, not from the key itself, so a Control
+// released a millisecond after the wheel it was pressed for is often gone from
+// the snapshot already: the client saw the key go down, yet scrolled the wheel
+// without it. One press before the first notch and one release after the last
+// leave the snapshot nothing to miss.
+
+/** The Control presses and releases a run sent, and where the last notch fell among them. */
+function controlRun(sent: Sent): { down: number; up: number; lastUpAfterLastNotch: boolean } {
+    let down = 0, up = 0, lastNotch = -1, lastUp = -1, prev = 0;
+    sent.forEach(([, msg], i) => {
+        const p = msg.split(',');
+        if (p[0] === 'kd' && Number(p[1]) === CONTROL_L) down++;
+        if (p[0] === 'ku' && Number(p[1]) === CONTROL_L) { up++; lastUp = i; }
+        if (p[0] !== 'm' && p[0] !== 'm2') return;
+        const mask = Number(p[3]);
+        if ((mask & 24) && !(prev & 24)) lastNotch = i;
+        prev = mask;
+    });
+    return { down, up, lastUpAfterLastNotch: lastUp > lastNotch };
+}
+
+for (const trackpad of [true, false]) {
+    const mode = trackpad ? 'trackpad' : 'direct touch';
+    const { input, sent } = makeInput(trackpad);
+    pinch(input, 100, 300, 30);
+    const c = controlRun(sent);
+    check(`${mode}: a pinch presses Control once and releases it once, after its last notch`,
+          c.down === 1 && c.up === 1 && c.lastUpAfterLastNotch && zooms(sent).in >= 5, JSON.stringify(c));
+}
+{
+    const { input, sent } = makeInput(false);
+    for (let i = 0; i < 20; i++) {
+        advance(16);
+        input._mouseWheelWrapper(wheel(-100 * Math.log(1.035), true));
+    }
+    advance(1000);
+    const c = controlRun(sent);
+    check('a touchpad pinch presses Control once and releases it once its steps stop',
+          c.down === 1 && c.up === 1 && c.lastUpAfterLastNotch, JSON.stringify(c));
+}
+{
+    // A touchpad pinch has no end the page can see, so its Control is still held
+    // when a tap comes straight after it: the tap must not be a Ctrl+click.
+    const { input, sent } = makeInput(false);
+    for (let i = 0; i < 20; i++) {
+        advance(16);
+        input._mouseWheelWrapper(wheel(-100 * Math.log(1.035), true));
+    }
+    advance(16);
+    const a = touch(1, 300, 300);
+    fire(input, 'touchstart', [a], [a]);
+    advance(40);
+    fire(input, 'touchend', [a], []);
+    advance(1000);
+    let control = false, clickUnderControl = false, prev = 0;
+    for (const [, msg] of sent) {
+        const p = msg.split(',');
+        if (p[0] === 'kd' && Number(p[1]) === CONTROL_L) control = true;
+        if (p[0] === 'ku' && Number(p[1]) === CONTROL_L) control = false;
+        if (p[0] !== 'm' && p[0] !== 'm2') continue;
+        const mask = Number(p[3]);
+        if ((mask & 1) && !(prev & 1) && control) clickUnderControl = true;
+        prev = mask;
+    }
+    check('a tap right after a touchpad pinch is a plain click, not Ctrl+click',
+          !clickUnderControl && controlRun(sent).up === 1, JSON.stringify(controlRun(sent)));
+}
+
 // --- trackpad acceleration --------------------------------------------------
 // A finger's travel goes out as it is while it moves slowly, for aiming, and
 // grows with its speed, which is taken from the reports' own timestamps: the
