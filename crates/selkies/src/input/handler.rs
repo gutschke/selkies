@@ -754,9 +754,14 @@ impl Dispatcher {
     async fn keyboard_worker_step(self: &Arc<Self>) {
         let mut buffer = String::new();
         loop {
+            // Taken and marked busy under one lock: a pointer event that finds the queue empty
+            // and the worker idle between the two would reach the seat ahead of this key
+            // (`behind_keys`).
             let item = {
                 let mut st = self.state.lock();
-                st.wl_queue.pop_front()
+                let item = st.wl_queue.pop_front();
+                st.keyboard_busy = item.is_some();
+                item
             };
             let item = match item {
                 Some(item) => item,
@@ -774,7 +779,6 @@ impl Dispatcher {
                     continue;
                 }
             };
-            self.state.lock().keyboard_busy = true;
             self.worker_item(item, &mut buffer).await;
             self.state.lock().keyboard_busy = false;
             if buffer.is_empty() && self.state.lock().wl_queue.is_empty() {
