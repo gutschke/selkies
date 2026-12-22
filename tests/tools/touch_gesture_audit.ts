@@ -93,6 +93,7 @@ Object.assign(globalThis, {
         activeElement: null,
         fullscreenElement: null,
         addEventListener() {},
+        removeEventListener() {},
     } satisfies StandIn<Document>,
 });
 
@@ -1418,7 +1419,7 @@ function attachedInput(): { input: Input; sent: Sent; on: Listeners; style: Map<
     const style = new Map<string, string>();
     const page: StandIn<HTMLElement> = {
         ...element,
-        style: { setProperty(name: string, value: string) { style.set(name, value); } },
+        style: { setProperty(name: string, value: string) { style.set(name, value); }, getPropertyValue: () => '', getPropertyPriority: () => '' },
         nodeType: 1,
         contains: (node) => node === page,
         addEventListener(type: string, fn: (e: unknown) => void) { on.set(type, fn); },
@@ -1656,6 +1657,50 @@ for (const fingers of [2, 3]) {
     advance(500);
     check('direct touch: a long press beside a palm the system canceled is a right click at 750 ms',
           c.right === 'down,up' && c.left === '' && c.rightAt === landed + 750, `right ${c.right} at ${c.rightAt === undefined ? '-' : c.rightAt - landed} ms, left ${c.left}`);
+}
+
+/** An overlay whose inline style keeps a value and a priority per property, as a browser's does, starting from `own`. */
+function styledOverlay(own: Record<string, [value: string, priority: string]> = {}): { page: StandIn<HTMLElement>; inline: (name: string) => string } {
+    const props = new Map<string, [string, string]>(Object.entries(own));
+    const page: StandIn<HTMLElement> = {
+        ...element,
+        style: {
+            setProperty(name: string, value: string | null, priority = '') { props.set(name, [value ?? '', priority]); },
+            getPropertyValue: (name: string) => props.get(name)?.[0] ?? '',
+            getPropertyPriority: (name: string) => props.get(name)?.[1] ?? '',
+            removeProperty(name: string) { const v = props.get(name)?.[0] ?? ''; props.delete(name); return v; },
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        toggleAttribute: () => false,
+    };
+    page.contains = (node) => node === page;
+    const inline = (name: string): string => { const p = props.get(name); return p ? `${p[0]}${p[1] ? ' !' + p[1] : ''}` : 'unset'; };
+    return { page, inline };
+}
+{
+    const { page, inline } = styledOverlay({ 'touch-action': ['pan-y', 'important'] });
+    const input = new Input(standIn<HTMLElement>(page), () => {});
+    input.attach_context();
+    const attached = inline('touch-action');
+    input.detach_context();
+    check('an overlay with a touch policy of its own takes none while attached and gets its own back',
+          attached === 'none' && inline('touch-action') === 'pan-y !important', `attached ${attached}, after ${inline('touch-action')}`);
+}
+{
+    const { page, inline } = styledOverlay({ 'touch-action': ['pan-y', ''] });
+    new Input(standIn<HTMLElement>(page), () => {}).detach_context();
+    check('a detach with no attach leaves the overlay its own touch policy', inline('touch-action') === 'pan-y', inline('touch-action'));
+}
+{
+    const { page, inline } = styledOverlay();
+    const input = new Input(standIn<HTMLElement>(page), () => {});
+    input.setSharedMode(true);
+    input.attach();
+    const attached = inline('touch-action');
+    input.detach();
+    check('a shared page tells the browser it takes every touch gesture itself, and lets go on detach',
+          attached === 'none' && inline('touch-action') === 'unset', `attached ${attached}, after ${inline('touch-action')}`);
 }
 
 process.exit(failed === 0 ? 0 : 1);
