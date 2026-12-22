@@ -2594,7 +2594,7 @@ async fn text_for_mutter_is_never_pasted() {
     impl super::ClipboardSink for NoPaste {
         async fn handle(&self, _conn: ConnId, _msg: &str) {}
         async fn paste_hold(&self, _keysym: u32) {}
-        async fn paste_text(&self, text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> bool {
+        async fn paste_text(&self, text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> Pasted {
             panic!("{text} was pasted");
         }
     }

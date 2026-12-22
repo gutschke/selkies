@@ -411,7 +411,6 @@ impl CompositorClipboard for pixelflux::ScreenCapture {
     fn clipboard_data_control_app(&self, display: &str) -> Result<bool, String> {
         pixelflux::ScreenCapture::clipboard_data_control_app(self, display)
             .map_err(|e| e.to_string())
-
     }
 
     fn allow_app_clipboard(&self) {
