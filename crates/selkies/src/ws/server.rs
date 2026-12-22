@@ -1929,7 +1929,7 @@ impl WsService {
 
     /// Update the realized stream resolution of `display_id` from an application-driven resize
     /// (for example a renderer changing internal scale) and broadcast `stream_resolution` to
-    /// connected clients.
+    /// connected clients. The page's request ends there: the size is the application's now.
     pub async fn set_stream_resolution(&self, display_id: &str, width: i32, height: i32) {
         if width <= 0 || height <= 0 {
             return;
@@ -1940,6 +1940,7 @@ impl WsService {
             if let Some(d) = st.displays.get_mut(display_id) {
                 d.width = width;
                 d.height = height;
+                d.request = None;
                 known = true;
             }
             if let Some(layout) = st.layouts.get_mut(display_id) {
@@ -2617,6 +2618,9 @@ impl WsService {
                 }
             } else {
                 d.reask(asked, (w, h));
+            }
+            if keeps_geometry {
+                d.request = None;
             }
             let mut scale_changed = false;
             if let Some(scale) = s.display_scale
@@ -4731,7 +4735,9 @@ impl WsService {
 
     /// The union layout from all display clients, and the fastest stream: a real display's
     /// refresh caps what a vsynced application shows, so its modes never run slower than that.
-    /// Each display's size is marked laid out (`DisplayState::laid_out`).
+    /// Each display's size is marked laid out (`DisplayState::laid_out`), and a primary the
+    /// feedback guard clamps no longer stands on its page's request, which asked for the size
+    /// refused.
     fn compute_layouts(&self) -> Option<(Layouts, i32, i32, f64)> {
         let mut st = self.st.lock();
         let primary = st.displays.get(PRIMARY_DISPLAY);
@@ -4741,6 +4747,7 @@ impl WsService {
             .find(|(d, _)| d.as_str() != PRIMARY_DISPLAY);
         let mut layouts = Layouts::new();
         let (mut total_w, mut total_h) = (0, 0);
+        let mut clamped = false;
         match (primary, secondary) {
             (Some(p), None) if p.width > 0 && p.height > 0 => {
                 layouts.insert(
@@ -4758,6 +4765,7 @@ impl WsService {
                 // Auto-resize feedback guard, shared with the WebRTC layout engine.
                 let previous = (!st.layouts.is_empty()).then_some(&st.layouts);
                 let (pw, ph) = clamp_primary_feedback((p.width, p.height), previous, position);
+                clamped = (pw, ph) != (p.width, p.height);
                 if pw > 0 && ph > 0 && s.width > 0 && s.height > 0 {
                     let (computed, w, h) =
                         compute_dual_layout((pw, ph), (s.width, s.height), position);
@@ -4784,6 +4792,9 @@ impl WsService {
                     .unwrap_or(st.seeds.framerate)
             })
             .fold(0.0, f64::max);
+        if clamped && let Some(p) = st.displays.get_mut(PRIMARY_DISPLAY) {
+            p.request = None;
+        }
         for d in st.displays.values_mut() {
             d.laid_out = Some((d.width, d.height));
         }
