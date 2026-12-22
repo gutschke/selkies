@@ -2038,6 +2038,7 @@ export class Input {
     _twoFinger!: TwoFingerGesture | null;
     _gestureFingers!: number;
     _gestureLost!: boolean;
+    _gestureTouches!: number;
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
     _touchScrollMode!: boolean;
     _trackpadMode!: boolean;
@@ -2287,6 +2288,8 @@ export class Input {
         this._gestureFingers = 0;
         /** Whether the browser canceled the finger the direct touch under way belonged to: it sends nothing more until every finger is up. */
         this._gestureLost = false;
+        /** How many touches have landed in the direct touch under way. */
+        this._gestureTouches = 0;
         this._TAP_THRESHOLD_DISTANCE_SQ = 10*10;
         /** Whether a one-finger drag in direct touch scrolls rather than drags (`setTouchScrollMode`). */
         this._touchScrollMode = false;
@@ -2982,6 +2985,7 @@ export class Input {
         this._twoFinger = null;
         this._gestureFingers = 0;
         this._gestureLost = false;
+        this._gestureTouches = 0;
         if (this._longPressTimer) {
             clearTimeout(this._longPressTimer);
             this._longPressTimer = null;
@@ -5606,6 +5610,7 @@ export class Input {
             if (this._activeTouches.size === 0) {
                 this._gestureFingers = 0;
                 this._gestureLost = false;
+                this._gestureTouches = 0;
             }
             if (!this.use_browser_cursors) {
                 this.cursorDiv.style.display = 'block';
@@ -5619,6 +5624,7 @@ export class Input {
                         startTime: now, identifier: touch.identifier,
                         longPressCompleted: false
                     });
+                    this._gestureTouches++;
                     if (i === 0) {
                         this._calculateTouchCoordinates(touch);
                     }
@@ -5829,14 +5835,16 @@ export class Input {
 
     /**
      * Treats the touch `identifier`, which the browser canceled, as one that never landed, where
-     * it is a second finger canceled before the two did anything: a palm the system rejects
-     * arrives as a touch and its cancel, and the finger beside it taps or long-presses as if alone,
-     * timed from its own landing. Returns whether it did; any other cancel is the caller's.
-     * @param identifier
-     * @returns
+     * it is one of the only two touches of the gesture, canceled before the two did anything and
+     * while no drag is held: a palm the system rejects arrives as a touch and its cancel, and the
+     * finger beside it taps or long-presses as if alone, timed from its own landing, with the
+     * pointer back on it. A gesture that had other fingers keeps its rule that none of them clicks,
+     * and a held drag is released as any other canceled one is.
+     * @param identifier The touch the browser canceled.
+     * @returns Whether it was taken for a palm; any other cancel is the caller's.
      */
     _palmCanceled(identifier: number): boolean {
-        if (this._gestureFingers !== 2 || this._activeTouches.size !== 2 || identifier === this._activeTouchIdentifier) return false;
+        if (this._gestureTouches !== 2 || this._activeTouches.size !== 2 || this._joinedDrag !== null) return false;
         if (this._twoFinger && this._twoFinger.kind !== null) return false;
         for (const t of this._activeTouches.values()) {
             const dx = t.currentX - t.startX;
@@ -5850,10 +5858,8 @@ export class Input {
         this._isTwoFingerGesture = false;
         this._twoFinger = null;
         if (!this.use_browser_cursors) this.cursorDiv.style.visibility = 'visible';
-        if (!rest.longPressCompleted) {
-            this._calculateTouchCoordinates({ clientX: rest.currentX, clientY: rest.currentY });
-            this._armLongPress(id, rest.startTime);
-        }
+        this._calculateTouchCoordinates({ clientX: rest.currentX, clientY: rest.currentY });
+        if (!rest.longPressCompleted) this._armLongPress(id, rest.startTime);
         return true;
     }
 
