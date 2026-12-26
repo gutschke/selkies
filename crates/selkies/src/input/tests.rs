@@ -2989,6 +2989,31 @@ async fn on_a_host_a_chord_takes_a_key_of_any_of_its_layouts_and_never_a_dead_ke
     h.disconnect().await;
 }
 
+/// On a host none of whose layouts has Latin letters, a chord on a letter goes on the key a US
+/// keyboard has it on, where the user of a Russian keyboard presses it: Ctrl+C is Ctrl and the
+/// C key, whether the client sends c or the Cyrillic letter on that key.
+#[tokio::test]
+async fn on_a_host_with_no_latin_layout_a_chord_on_a_letter_takes_its_us_key() {
+    let seat = Arc::new(FakeSeat::host("ru"));
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    let ctrl = |key: &str| {
+        [
+            format!("kd,{CONTROL_L}"),
+            format!("kd,{key}"),
+            format!("ku,{key}"),
+            format!("ku,{CONTROL_L}"),
+        ]
+    };
+    let chord = ctrl("99");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37, 54], "Ctrl and the C key");
+    let chord = ctrl("1747");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37, 54], "Ctrl and the key of the es");
+    h.disconnect().await;
+}
+
 /// A key held while the host switches layouts goes up on the key it went down on, and the
 /// next one is placed on the layout switched to.
 #[tokio::test]

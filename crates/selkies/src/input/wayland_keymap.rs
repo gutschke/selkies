@@ -92,7 +92,8 @@ pub struct WaylandKeymapOwner {
     /// is bound there, so a keysym it lacks is not pressed.
     host: bool,
     /// On a host, the keysyms its active layout lacks that another of its layouts has, to
-    /// their keys there: where a chord goes, as a shortcut names a key of any layout.
+    /// their keys there: where a chord goes, as a shortcut names a key of any layout. A Latin
+    /// letter none of them has is on its US key ([`Self::us_letters`]).
     elsewhere: HashMap<u32, Placement>,
 }
 
@@ -234,6 +235,11 @@ impl WaylandKeymapOwner {
         if !host {
             overlay_codes.extend(OVERFLOW_BASE_KEYCODE..OVERFLOW_BASE_KEYCODE + OVERFLOW_SLOTS);
         }
+        if host {
+            for (sym, place) in Self::us_letters(&seat) {
+                elsewhere.entry(sym).or_insert(place);
+            }
+        }
         elsewhere.retain(|sym, _| *sym != 0 && !map.contains_key(sym));
         // Fallbacks are the conventional evdev+8 keycodes.
         let kc_of = |ks: u32, dflt: u32| map.get(&ks).map(|p| p.0).unwrap_or(dflt);
@@ -254,6 +260,23 @@ impl WaylandKeymapOwner {
             host,
             elsewhere,
         })
+    }
+
+    /// The Latin letters to the keys a US keyboard has them on: where a chord on a letter goes
+    /// on a host none of whose layouts has it, as a Russian keyboard's user presses Ctrl+C on
+    /// the key that is C on a US one.
+    fn us_letters(seat: &Arc<dyn WaylandSeat>) -> Vec<(u32, Placement)> {
+        pixelflux::wayland::keymap::compile_rmlvo("", "", "us", "", "")
+            .and_then(|text| Self::new(seat.clone(), &text).ok())
+            .map(|us| {
+                us.map
+                    .into_iter()
+                    .filter(|(sym, _)| {
+                        char::from_u32(*sym).is_some_and(|c| c.is_ascii_alphabetic())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Types with the keys of the base layout alone and binds none, for a program that passes
@@ -305,8 +328,9 @@ impl WaylandKeymapOwner {
         self.map.contains_key(&keysym) || (self.host && !self.spelled(keysym).is_empty())
     }
 
-    /// Whether a chord on this keysym has a key: on a host, also one of another of its layouts
-    /// (`elsewhere`), never a dead key, whose chord would be a different shortcut.
+    /// Whether a chord on this keysym has a key: on a host, also one of another of its layouts,
+    /// or a Latin letter's US key (`elsewhere`), never a dead key, whose chord would be a
+    /// different shortcut.
     pub fn resolves_chord(&self, keysym: u32) -> bool {
         self.map.contains_key(&keysym) || self.elsewhere.contains_key(&keysym)
     }
