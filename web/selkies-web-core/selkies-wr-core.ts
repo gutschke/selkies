@@ -747,6 +747,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * last, or what was picked since; empty until either.
 	 */
 	let streamCodec = '';
+	/** Runs from a pick of H.264 until the server names it: its word of another codec meanwhile is from before. */
+	let h264Wait: number | undefined;
+	/**
+	 * How long that is at most. The pick's way up, the capture's restart and
+	 * the second it settles for take a few seconds, and a slow link holds the
+	 * messages ahead of the pick as well. A pick the server does not take costs
+	 * the page some of its size for as long.
+	 */
+	const H264_WAIT_MS = 20_000;
+	/** The codec the server named last. It names one as its stream changes and no more, so a word left aside does not come again. */
+	let namedCodec = '';
 	/** The size last asked for on this connection, `WxH`; empty before the first. */
 	let requestedSize = '';
 	/** The preset as it was picked: `manualWidth` and `manualHeight` follow what the server made of it. */
@@ -1691,6 +1702,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 		try {
 			const settingsJson = JSON.stringify(settingsToSend);
+			// A stored H.264 may switch the display: its size first, as for a pick.
+			if (settingsToSend['encoder'] !== undefined && codecOfEncoder(String(settingsToSend['encoder'])) === 'h264') followStreamCodec('h264', true);
 			webrtc!.sendDataChannelMessage(`SETTINGS,${settingsJson}`);
 			persistentSettingsSent = true;
 			console.log('Sent initial settings to server:', settingsToSend);
@@ -1982,11 +1995,29 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * Takes the codec the display streams now, and requests its size again
 	 * where the new codec's bound makes it another one than was asked for: a
 	 * switch to H.264 shrinks a picture past its bound, a switch away gives it
-	 * back. A desktop that keeps its size was never asked for one.
+	 * back. A desktop that keeps its size was never asked for one. A pick of
+	 * H.264 stands until the server names it, and gives way to the codec named
+	 * last where that takes longer than `H264_WAIT_MS`.
 	 * @param codec A codec name.
+	 * @param [picked] Whether it was picked, here or by a page beside this one, and is not the server's word of the stream.
 	 */
-	function followStreamCodec(codec: string): void {
-		if (!codec || codec === streamCodec) return;
+	function followStreamCodec(codec: string, picked = false): void {
+		if (!codec) return;
+		if (!picked) {
+			namedCodec = codec;
+			if (h264Wait !== undefined && codec !== 'h264') return;
+		}
+		if (!picked || codec !== 'h264') {
+			clearTimeout(h264Wait);
+			h264Wait = undefined;
+		}
+		if (codec === streamCodec) return;
+		if (picked && codec === 'h264') {
+			h264Wait = setTimeout((): void => {
+				h264Wait = undefined;
+				followStreamCodec(namedCodec);
+			}, H264_WAIT_MS);
+		}
 		streamCodec = codec;
 		if (isSharedMode || !input || !requestedSize) return;
 		const [width, height] = window.manualResolution
@@ -2846,10 +2877,14 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			}
 			if (picked.length > 0) passthrough.picked = picked;
 		}
+		// The server takes the two in turn, and restarts the capture for the encoder:
+		// the size H.264 may have goes ahead of it, the whole one of another behind.
+		const codec = settings.encoder !== undefined ? codecOfEncoder(encoder) : '';
+		if (codec === 'h264') followStreamCodec(codec, true);
 		if (Object.keys(passthrough).length > 0) {
 			webrtc!.sendDataChannelMessage(`SETTINGS,${JSON.stringify(passthrough)}`);
 		}
-		if (settings.encoder !== undefined) followStreamCodec(codecOfEncoder(encoder));
+		if (codec && codec !== 'h264') followStreamCodec(codec, true);
 		if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
 			// Sent after SETTINGS updates the server's alignment flag, so turning
 			// 16-pixel alignment off does not get snapped back to 16 by the old flag.
@@ -2881,7 +2916,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		for (const [name, value] of Object.entries(changed)) window[name] = value;
 		if (changed.encoder !== undefined) {
 			encoder = String(changed.encoder);
-			followStreamCodec(codecOfEncoder(encoder));
+			followStreamCodec(codecOfEncoder(encoder), true);
 		}
 		if (changed.video_crf !== undefined) crf = Number.parseInt(String(changed.video_crf), 10);
 		if (changed.video_bitrate !== undefined) videoBitRate = Number.parseInt(String(changed.video_bitrate), 10);
@@ -4473,7 +4508,9 @@ perms = parsed;
 			clipboardStatus = 'disabled';
 			windowResolution = [];
 			encoder = ""
-			streamCodec = requestedSize = '';
+			streamCodec = namedCodec = requestedSize = '';
+			clearTimeout(h264Wait);
+			h264Wait = undefined;
 			pickedPreset = null;
 			gamepad = {
 					gamepadState: 'disconnected',
