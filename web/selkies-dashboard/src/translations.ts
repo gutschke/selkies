@@ -310,7 +310,6 @@ const en: Dictionary = {
     },
     notifications: {
         title: "Notifications",
-        errorPrefix: "Error:",
         unknownError: "An unknown error occurred.",
         copiedTitle: "Copied: {label}",
         copiedMessage: "Link copied to clipboard: {textToCopy}",
@@ -843,7 +842,6 @@ const es: Dictionary = {
     },
     notifications: {
         title: "Notificaciones",
-        errorPrefix: "Error:",
         unknownError: "Ocurrió un error desconocido.",
         copiedTitle: "Copiado: {label}",
         copiedMessage: "Enlace copiado al portapapeles: {textToCopy}",
@@ -1376,7 +1374,6 @@ const zh_cn: Dictionary = {
     },
     notifications: {
         title: "通知",
-        errorPrefix: "错误:",
         unknownError: "发生未知错误。",
         copiedTitle: "已复制: {label}",
         copiedMessage: "链接已复制到剪贴板: {textToCopy}",
@@ -1909,7 +1906,6 @@ const zh_tw: Dictionary = {
     },
     notifications: {
         title: "通知",
-        errorPrefix: "錯誤:",
         unknownError: "發生未知的錯誤。",
         copiedTitle: "已複製: {label}",
         copiedMessage: "連結已複製到剪貼簿: {textToCopy}",
@@ -2442,7 +2438,6 @@ const hi: Dictionary = {
     },
     notifications: {
         title: "सूचनाएँ",
-        errorPrefix: "त्रुटि:",
         unknownError: "एक अज्ञात त्रुटि हुई।",
         copiedTitle: "कॉपी किया गया: {label}",
         copiedMessage: "लिंक क्लिपबोर्ड पर कॉपी किया गया: {textToCopy}",
@@ -2975,7 +2970,6 @@ const pt: Dictionary = {
     },
     notifications: {
         title: "Notificações",
-        errorPrefix: "Erro:",
         unknownError: "Ocorreu um erro desconhecido.",
         copiedTitle: "Copiado: {label}",
         copiedMessage: "Link copiado para a área de transferência: {textToCopy}",
@@ -3508,7 +3502,6 @@ const fr: Dictionary = {
     },
     notifications: {
         title: "Notifications",
-        errorPrefix: "Erreur :",
         unknownError: "Une erreur inconnue s'est produite.",
         copiedTitle: "Copié : {label}",
         copiedMessage: "Lien copié dans le presse-papiers : {textToCopy}",
@@ -4041,7 +4034,6 @@ const ru: Dictionary = {
     },
     notifications: {
         title: "Уведомления",
-        errorPrefix: "Ошибка:",
         unknownError: "Произошла неизвестная ошибка.",
         copiedTitle: "Скопировано: {label}",
         copiedMessage: "Ссылка скопирована в буфер обмена: {textToCopy}",
@@ -4577,7 +4569,6 @@ const de: Dictionary = {
     },
     notifications: {
         title: "Benachrichtigungen",
-        errorPrefix: "Fehler:",
         unknownError: "Ein unbekannter Fehler ist aufgetreten.",
         copiedTitle: "Kopiert: {label}",
         copiedMessage: "Link in die Zwischenablage kopiert: {textToCopy}",
@@ -5110,7 +5101,6 @@ const tr: Dictionary = {
     },
     notifications: {
         title: "Bildirimler",
-        errorPrefix: "Hata:",
         unknownError: "Bilinmeyen bir hata oluştu.",
         copiedTitle: "Kopyalandı: {label}",
         copiedMessage: "Bağlantı panoya kopyalandı: {textToCopy}",
@@ -5643,7 +5633,6 @@ const it: Dictionary = {
     },
     notifications: {
         title: "Notifiche",
-        errorPrefix: "Errore:",
         unknownError: "Si è verificato un errore sconosciuto.",
         copiedTitle: "Copiato: {label}",
         copiedMessage: "Link copiato negli appunti: {textToCopy}",
@@ -6176,7 +6165,6 @@ const nl: Dictionary = {
     },
     notifications: {
         title: "Meldingen",
-        errorPrefix: "Fout:",
         unknownError: "Er is een onbekende fout opgetreden.",
         copiedTitle: "Gekopieerd: {label}",
         copiedMessage: "Link gekopieerd naar klembord: {textToCopy}",
@@ -6709,7 +6697,6 @@ const ar: Dictionary = {
     },
     notifications: {
         title: "الإشعارات",
-        errorPrefix: "خطأ:",
         unknownError: "حدث خطأ غير معروف.",
         copiedTitle: "تم النسخ: {label}",
         copiedMessage: "تم نسخ الرابط إلى الحافظة: {textToCopy}",
@@ -7250,7 +7237,6 @@ const ko: Dictionary = {
     },
     notifications: {
         title: "알림",
-        errorPrefix: "오류:",
         unknownError: "알 수 없는 오류가 발생했습니다.",
         copiedTitle: "복사됨: {label}",
         copiedMessage: "링크가 클립보드에 복사되었습니다: {textToCopy}",
@@ -7783,7 +7769,6 @@ const ja: Dictionary = {
     },
     notifications: {
         title: "通知",
-        errorPrefix: "エラー:",
         unknownError: "不明なエラーが発生しました。",
         copiedTitle: "コピーしました: {label}",
         copiedMessage: "リンクをクリップボードにコピーしました: {textToCopy}",
@@ -8316,7 +8301,6 @@ const vi: Dictionary = {
     },
     notifications: {
         title: "Thông báo",
-        errorPrefix: "Lỗi:",
         unknownError: "Đã xảy ra lỗi không xác định.",
         copiedTitle: "Đã sao chép: {label}",
         copiedMessage: "Đã sao chép liên kết vào bộ nhớ tạm: {textToCopy}",
@@ -8849,7 +8833,6 @@ const th: Dictionary = {
     },
     notifications: {
         title: "การแจ้งเตือน",
-        errorPrefix: "ข้อผิดพลาด:",
         unknownError: "เกิดข้อผิดพลาดที่ไม่รู้จัก",
         copiedTitle: "คัดลอกแล้ว: {label}",
         copiedMessage: "คัดลอกลิงก์ไปยังคลิปบอร์ดแล้ว: {textToCopy}",
@@ -9382,7 +9365,6 @@ const fil: Dictionary = {
     },
     notifications: {
         title: "Mga notipikasyon",
-        errorPrefix: "Kamalian:",
         unknownError: "May naganap na hindi kilalang error.",
         copiedTitle: "Kinopya: {label}",
         copiedMessage: "Nakopya ang link sa clipboard: {textToCopy}",
@@ -9915,7 +9897,6 @@ const da: Dictionary = {
     },
     notifications: {
         title: "Notifikationer",
-        errorPrefix: "Fejl:",
         unknownError: "Der opstod en ukendt fejl.",
         copiedTitle: "Kopieret: {label}",
         copiedMessage: "Link kopieret til udklipsholder: {textToCopy}",

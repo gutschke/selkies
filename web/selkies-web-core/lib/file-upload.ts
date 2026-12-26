@@ -39,6 +39,7 @@
  */
 import UploadWorker from '../upload-worker.ts?worker&inline';
 import { sessionAuthHeaders, withSessionToken } from './session-token.ts';
+import { refusalOf } from './upload-answer.ts';
 import type { CreditReport, CreditUpload } from './upload-credit.ts';
 import { randomId } from './util.ts';
 import { elementByTag, isTag, messageOf } from './narrow.ts';
@@ -149,7 +150,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
                     if (xhr.getResponseHeader('X-Upload-Credit')) creditOffered = true;
                     resolve();
                 } else {
-                    reject(new Error(`upload failed (${xhr.status}): ${String(xhr.responseText || '').slice(0, 160)}`));
+                    reject(new Error(refusalOf({ status: xhr.status, body: xhr.responseText })));
                 }
             };
             xhr.onerror = (): void => {
@@ -286,12 +287,19 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         }
 
         if (isFileEntry(entry)) {
+            let file: File;
             try {
-                const file = await getFileFromEntry(entry);
+                file = await getFileFromEntry(entry);
+            } catch (err) {
+                console.error(`Error reading ${pathToSend}: ${String(err)}`);
+                post({ status: 'error', fileName: pathToSend, message: messageOf(err) || String(err) });
+                return;
+            }
+            try {
                 await uploadFileObject(file, pathToSend);
             } catch (err) {
-                console.error(`Error processing file ${pathToSend}: ${String(err)}`);
-                post({ status: 'error', fileName: pathToSend, message: `Error processing file: ${messageOf(err) || String(err)}` });
+                // Reported already; the rest still go.
+                console.error(`Error uploading ${pathToSend}: ${messageOf(err) || String(err)}`);
             }
         } else if (isDirectoryEntry(entry)) {
             const dirReader = entry.createReader();

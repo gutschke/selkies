@@ -24,6 +24,8 @@
  * @module
  */
 
+import { refusalOf } from './upload-answer.ts';
+
 /** What the page asks the worker to upload. */
 export interface CreditUpload {
     /** The socket's URL. */
@@ -227,7 +229,7 @@ export function createCreditSender(report: (report: CreditReport) => void): (upl
             const message: unknown = JSON.parse(String(event.data));
             if (typeof message !== 'object' || message === null) return;
             if ('error' in message) {
-                drop({ type: 'error', message: `upload failed (${numberOf(message, 'status')}): ${String(message.error).slice(0, 160)}` });
+                drop({ type: 'error', message: refusalOf({ status: numberOf(message, 'status'), body: JSON.stringify({ message: message.error }) }) });
                 return;
             }
             if ('done' in message) {

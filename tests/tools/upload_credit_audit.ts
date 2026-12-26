@@ -133,7 +133,7 @@ const data = new Uint8Array(3 * 1024 * 1024 + 123).map((_, i) => (i * 7) % 251);
   socket.tell({ limit: 1400, message: 1400, arrived: 0 });
   socket.tell({ error: 'invalid upload path', status: 400 });
   const last = reports.at(-1);
-  check('a refusal carries the server\'s message', last?.type === 'error' && last.message === 'upload failed (400): invalid upload path' && socket.closed, JSON.stringify(last));
+  check('a refusal carries the server\'s message', last?.type === 'error' && last.message === 'invalid upload path' && socket.closed, JSON.stringify(last));
 }
 
 {
