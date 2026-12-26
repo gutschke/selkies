@@ -88,6 +88,8 @@ impl GrabSerial {
 pub enum Event {
     /// The guest's clipboard has this, or nothing that is carried.
     Copied(Option<Copied>),
+    /// The agent is further with the file under way.
+    Further,
     /// The file under way ended: the guest has it, or does not for the reason given.
     File(Result<(), &'static str>),
 }
@@ -270,8 +272,9 @@ impl Peer {
                 selection: SECONDARY,
                 ..
             } => {
-                if let Some(file) = self.file.as_mut() {
-                    file.out = file.out.saturating_sub(1);
+                if let Some(file) = self.file.as_mut().filter(|file| file.out > 0) {
+                    file.out -= 1;
+                    events.push(Event::Further);
                 }
             }
             // A program in the guest waits for the answer, so there is always one.
@@ -474,7 +477,10 @@ impl Peer {
         };
         let ended = match status {
             FileStatus::Send => {
-                file.taken = true;
+                // Said again it is no step, or a guest could keep a file waiting for ever.
+                if !std::mem::replace(&mut file.taken, true) {
+                    events.push(Event::Further);
+                }
                 return;
             }
             // Windows' agent says no more than this of a path too long for it.
@@ -801,7 +807,9 @@ mod tests {
         assert_eq!(peer.wants(), None);
         say(&mut peer, kind::FILE_STATUS, &[7, 0], b"");
         assert_eq!(peer.wants(), None);
-        say(&mut peer, kind::FILE_STATUS, &[1, 0], b"");
+        let further = say(&mut peer, kind::FILE_STATUS, &[1, 0], b"");
+        assert_eq!(further, [Event::Further]);
+        assert_eq!(say(&mut peer, kind::FILE_STATUS, &[1, 0], b""), []);
         assert_eq!(peer.wants(), Some(5));
         peer.file_data(Bytes::from_static(b"hello"));
         assert_eq!(

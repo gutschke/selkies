@@ -35,8 +35,7 @@ use selkies_qemu::profile::{
     selkies_env_pairs,
 };
 use selkies_qemu::qmp;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::files::{FileRoot, Recipient};
 use crate::http;
@@ -74,12 +73,6 @@ const QEMU_BOOL_FLAGS: &[&str] = &[
     "no-shm",
     "print-selkies-env",
 ];
-
-/// How long a page waits to hear that the guest has its upload: less than proxies let a request go
-/// without an answer. A slower one goes on, and how it ends is in the log.
-const DELIVERY_WAIT: Duration = Duration::from_secs(50);
-/// The uploads held open for a guest that has yet to take them. One more waits with its page.
-const UPLOADS_WAITING: usize = 64;
 
 /// A folder of this process's own that uploads wait in until the guest's agent has them.
 struct UploadsFolder {
@@ -124,19 +117,6 @@ struct ToGuest {
     /// Whether they are removed from there, as from a folder of this process's own.
     removes: bool,
     guest: FileSender,
-    /// The uploads that may still wait ([`UPLOADS_WAITING`]).
-    waiting: Arc<Semaphore>,
-}
-
-impl ToGuest {
-    fn new(root: FileRoot, removes: bool, guest: FileSender) -> Self {
-        Self {
-            root,
-            removes,
-            guest,
-            waiting: Arc::new(Semaphore::new(UPLOADS_WAITING)),
-        }
-    }
 }
 
 impl Recipient for ToGuest {
@@ -166,21 +146,7 @@ impl Recipient for ToGuest {
                 .ok()
                 .flatten()
                 .ok_or("the upload is no longer there")?;
-            let by = Instant::now() + DELIVERY_WAIT;
-            let place = timeout_at(by, self.waiting.clone().acquire_owned()).await;
-            let Ok(Ok(place)) = place else {
-                return Err("the virtual machine has yet to take the uploads before it".to_owned());
-            };
-            let (guest, path) = (self.guest.clone(), name.to_owned());
-            let sent = tokio::spawn(async move {
-                let _place = place;
-                guest.send(path, file, size).await
-            });
-            match timeout_at(by, sent).await {
-                Ok(Ok(ended)) => ended,
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Ok(()),
-            }
+            self.guest.send(name.to_owned(), file, size).await
         })
     }
 }
@@ -626,9 +592,11 @@ fn run_integrated(
     // Where the operator named a folder, the uploads are kept there as well.
     let recipient = caps.uploads.map(|own| {
         let root = crate::core::expand_user(resolved.file_manager_path());
-        let removes = root == Path::new(&own);
-        let root = FileRoot::new(selkies_confine::realpath(&root));
-        Arc::new(ToGuest::new(root, removes, guest)) as Arc<dyn Recipient>
+        Arc::new(ToGuest {
+            removes: root == Path::new(&own),
+            root: FileRoot::new(selkies_confine::realpath(&root)),
+            guest,
+        }) as Arc<dyn Recipient>
     });
     let quarantine_mode = quarantine::Mode::parse(resolved.quarantine_xdg());
     settings::install(resolved);
@@ -1049,7 +1017,11 @@ mod tests {
             fs::write(root.join(name), "data").unwrap();
             // Without a guest's agent nobody takes it.
             let (guest, _) = agent::files();
-            let to_guest = ToGuest::new(FileRoot::new(root.clone()), removes, guest);
+            let to_guest = ToGuest {
+                root: FileRoot::new(root.clone()),
+                removes,
+                guest,
+            };
             assert!(to_guest.ready().is_err());
             assert!(to_guest.deliver(name).await.is_err());
             assert_eq!(root.join(name).exists(), !removes);
@@ -1059,24 +1031,5 @@ mod tests {
             }
         }
         assert!(root.join("dir").is_dir());
-    }
-
-    /// A guest whose agent is there and takes nothing has a number of uploads held for it, each an
-    /// open file, however long the pages go on.
-    #[tokio::test(start_paused = true)]
-    async fn uploads_a_guest_does_not_take_wait_up_to_a_bound() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path().canonicalize().unwrap();
-        let (guest, _files) = agent::files();
-        let to_guest = ToGuest::new(FileRoot::new(root.clone()), true, guest);
-        let deliveries = (0..100).map(|n| {
-            let name = n.to_string();
-            fs::write(root.join(&name), "data").unwrap();
-            let to_guest = &to_guest;
-            async move { to_guest.deliver(&name).await }
-        });
-        let ended = futures::future::join_all(deliveries).await;
-        assert_eq!(ended.iter().filter(|ended| ended.is_ok()).count(), 64);
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "refused, but kept");
     }
 }

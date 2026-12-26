@@ -37,11 +37,13 @@ export interface CreditUpload {
 }
 
 /**
- * What the worker reports: the bytes of the file the server has, the end, a
- * failure, or that no socket opened, which leaves the upload to a POST.
+ * What the worker reports: the bytes of the file the server has, that it has
+ * them all and hands them on, the end, a failure, or that no socket opened,
+ * which leaves the upload to a POST.
  */
 export type CreditReport =
     | { type: 'progress'; arrived: number }
+    | { type: 'delivering' }
     | { type: 'done' }
     | { type: 'error'; message: string }
     | { type: 'refused' };
@@ -230,6 +232,10 @@ export function createCreditSender(report: (report: CreditReport) => void): (upl
             if (typeof message !== 'object' || message === null) return;
             if ('error' in message) {
                 drop({ type: 'error', message: refusalOf({ status: numberOf(message, 'status'), body: JSON.stringify({ message: message.error }) }) });
+                return;
+            }
+            if ('delivering' in message) {
+                if (current) report({ type: 'delivering' });
                 return;
             }
             if ('done' in message) {

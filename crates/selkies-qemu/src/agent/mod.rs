@@ -31,7 +31,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use log::{info, warn};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -54,9 +54,11 @@ const POINTER_IN_USE: Duration = Duration::from_millis(500);
 const PIECE_WAITS: Duration = Duration::from_millis(4);
 /// Pointer states kept for a guest that does not read; the oldest go first.
 const MOST_MOVES: usize = 256;
-/// Files waiting for the one under way.
-const MOST_FILES: usize = 8;
-/// How long the guest may take for a file's next step: to take it, a piece of it, or the end.
+/// Files waiting for the one under way, each held open however long the guest takes: one more is
+/// refused, or a guest that takes none would have the host run out of descriptors and disk.
+const MOST_FILES: usize = 64;
+/// How long the guest may take for a file's next step: to take it, a piece of it, or the end. There
+/// is no limit to all of them together.
 const FILE_STALLS: Duration = Duration::from_secs(300);
 /// How long after the guest closed the port, or wrote what makes no sense, it is served again.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -78,6 +80,8 @@ pub struct GuestFile {
 pub struct FileSender {
     files: mpsc::Sender<GuestFile>,
     taken: watch::Receiver<bool>,
+    /// The files that may still be handed over ([`MOST_FILES`]).
+    places: Arc<Semaphore>,
 }
 
 impl FileSender {
@@ -93,6 +97,8 @@ impl FileSender {
     /// Says why the guest does not have it.
     pub async fn send(&self, path: String, file: std::fs::File, size: u64) -> Result<(), String> {
         const GONE: &str = "the virtual machine's agent went away";
+        const FULL: &str = "the virtual machine has yet to take the uploads before it";
+        let _place = self.places.try_acquire().map_err(|_| FULL.to_owned())?;
         let (done, ended) = oneshot::channel();
         let file = GuestFile {
             path,
@@ -100,8 +106,17 @@ impl FileSender {
             size,
             done,
         };
-        self.files.send(file).await.map_err(|_| GONE.to_owned())?;
-        ended.await.unwrap_or_else(|_| Err(GONE.to_owned()))
+        let through = async {
+            self.files.send(file).await.map_err(|_| GONE.to_owned())?;
+            ended.await.unwrap_or_else(|_| Err(GONE.to_owned()))
+        };
+        let mut taken = self.taken.clone();
+        tokio::select! {
+            biased;
+            ended = through => ended,
+            // One that waits for its turn has nobody to wait for then.
+            _ = taken.wait_for(|taken| !*taken) => Err(GONE.to_owned()),
+        }
     }
 }
 
@@ -120,6 +135,7 @@ pub fn files() -> (FileSender, FileReceiver) {
         FileSender {
             files: sender,
             taken,
+            places: Arc::new(Semaphore::new(MOST_FILES)),
         },
         FileReceiver {
             files: receiver,
@@ -332,6 +348,11 @@ impl Served<'_> {
                     for event in events {
                         match event {
                             Event::Copied(copied) => guests = Some(copied),
+                            Event::Further => {
+                                if let Some(file) = sending.as_mut() {
+                                    file.went_on();
+                                }
+                            }
                             Event::File(ended) => {
                                 if let Some(file) = sending.take() {
                                     file.end(ended.map_err(str::to_owned));
@@ -351,6 +372,9 @@ impl Served<'_> {
                     }
                 }
                 Some(file) = files.recv(), if sending.is_none() && peer.takes_files() => {
+                    if file.done.is_closed() {
+                        continue;
+                    }
                     match peer.start_file(&file.path, file.size) {
                         Ok(()) => sending = Some(Sending::new(file)),
                         Err(error) => { let _ = file.done.send(Err(error.to_owned())); }
@@ -372,6 +396,9 @@ impl Served<'_> {
                 },
                 () = sleep_until(stalled), if sending.is_some() => {
                     if peer.go_on() {
+                        if let Some(file) = sending.as_mut() {
+                            file.went_on();
+                        }
                         continue;
                     }
                     peer.cancel_file();
@@ -420,6 +447,11 @@ impl Sending {
         }
     }
 
+    /// Gives the guest its time for the next step.
+    fn went_on(&mut self) {
+        self.stalls = Instant::now() + FILE_STALLS;
+    }
+
     /// Says how it ended.
     fn end(self, ended: Result<(), String>) {
         match &ended {
@@ -449,7 +481,7 @@ async fn read_piece(sending: &mut Option<Sending>, wanted: Option<u64>) -> io::R
     sending.reading = None;
     let piece = piece.map_err(io::Error::other)??;
     sending.at += piece.len() as u64;
-    sending.stalls = Instant::now() + FILE_STALLS;
+    sending.went_on();
     Ok(piece.into())
 }
 
@@ -474,6 +506,8 @@ mod tests {
         stream: UnixStream,
         reader: Reader,
         left: Vec<u8>,
+        /// How long it waits for the bridge to write.
+        patience: Duration,
     }
 
     impl Guest {
@@ -496,7 +530,7 @@ mod tests {
                     return (kind, body.to_vec());
                 }
                 let mut piece = vec![0; 4096];
-                let read = timeout(WAIT, self.stream.read(&mut piece)).await;
+                let read = timeout(self.patience, self.stream.read(&mut piece)).await;
                 let size = read.expect("a message").unwrap();
                 assert!(size > 0, "the bridge closed the stream");
                 self.left.extend_from_slice(&piece[..size]);
@@ -561,6 +595,7 @@ mod tests {
                 stream,
                 reader: Reader::default(),
                 left: Vec::new(),
+                patience: WAIT,
             };
             guest.hears(kind::CAPABILITIES).await;
             guest.say(kind::CAPABILITIES, &[0, CAN], b"").await;
@@ -650,6 +685,100 @@ mod tests {
                 text: "한😀".into()
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_waits_for_its_turn_ends_with_the_agent_too() {
+        let mut bridge = Bridge::start();
+        let mut guest = bridge.guest().await;
+        let send = |name: &str| {
+            let (files, name, file) = (bridge.files.clone(), name.to_owned(), upload(b"data"));
+            tokio::spawn(async move { files.send(name, file, 4).await })
+        };
+        let (first, second) = (send("a"), send("b"));
+        guest.hears(kind::FILE_START).await;
+        bridge.open.send_replace(false);
+        for sent in [first, second] {
+            assert!(timeout(WAIT, sent).await.unwrap().unwrap().is_err());
+        }
+        // Nobody waits for the second any more, so the next agent is not given it.
+        let mut guest = bridge.guest().await;
+        let (files, file) = (bridge.files.clone(), upload(b"data"));
+        let _third = tokio::spawn(async move { files.send("c".into(), file, 4).await });
+        let start = guest.hears(kind::FILE_START).await;
+        assert!(start[4..].starts_with(b"[vdagent-file-xfer]\nname=c\n"));
+    }
+
+    #[tokio::test]
+    async fn files_a_guest_does_not_take_wait_up_to_a_bound() {
+        let mut bridge = Bridge::start();
+        let mut guest = bridge.guest().await;
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let (files, file) = (bridge.files.clone(), upload(b"data"));
+            waiting.spawn(async move { files.send("a".into(), file, 4).await });
+        }
+        for _ in 0..100 - MOST_FILES {
+            let refused = timeout(WAIT, waiting.join_next()).await.unwrap();
+            assert!(refused.unwrap().unwrap().is_err());
+        }
+        // The rest wait until the guest takes them, the next with them.
+        guest.hears(kind::FILE_START).await;
+        assert!(waiting.try_join_next().is_none());
+        guest.say(kind::FILE_STATUS, &[1, 5], b"").await;
+        let locked = timeout(WAIT, waiting.join_next()).await.unwrap();
+        assert!(locked.unwrap().unwrap().unwrap_err().contains("locked"));
+        guest.hears(kind::FILE_START).await;
+        let (files, file) = (bridge.files.clone(), upload(b"data"));
+        waiting.spawn(async move { files.send("a".into(), file, 4).await });
+        tokio::task::yield_now().await;
+        assert!(waiting.try_join_next().is_none());
+    }
+
+    /// Runs `file` through a guest that takes `each` for a step, and says how long it took.
+    async fn paced(size: u64, each: Duration, answers: bool) -> (Result<(), String>, Duration) {
+        let mut bridge = Bridge::start();
+        let mut guest = bridge.guest().await;
+        guest.patience = FILE_STALLS * 2;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(size).unwrap();
+        let files = bridge.files.clone();
+        let sent = tokio::spawn(async move { files.send("slow".into(), file, size).await });
+        guest.hears(kind::FILE_START).await;
+        let begun = Instant::now();
+        sleep(each).await;
+        guest.say(kind::FILE_STATUS, &[1, 0], b"").await;
+        let mut got = 0;
+        while got < size {
+            match guest.hear().await {
+                (kind::FILE_DATA, piece) => got += piece.len() as u64 - 12,
+                (kind::REQUEST, _) if answers => {
+                    sleep(each).await;
+                    guest.say(kind::CLIPBOARD, &[2, 0], b"").await;
+                }
+                (kind::FILE_STATUS, _) => break,
+                _ => {}
+            }
+        }
+        if got == size {
+            sleep(each).await;
+            guest.say(kind::FILE_STATUS, &[1, 3], b"").await;
+        }
+        (sent.await.unwrap(), begun.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_guest_has_its_time_for_each_step_and_a_stalled_one_not() {
+        const LARGE: u64 = 200 * 1024 * 1024;
+        let slow = FILE_STALLS - Duration::from_secs(10);
+        let (ended, took) = paced(LARGE, slow, true).await;
+        assert_eq!(ended, Ok(()));
+        assert!(took > FILE_STALLS * 3, "{took:?}");
+        // One that never says how far it is goes on without.
+        let (ended, _) = paced(LARGE, Duration::from_secs(1), false).await;
+        assert_eq!(ended, Ok(()));
+        let (ended, took) = paced(4, FILE_STALLS * 2, true).await;
+        assert!(ended.is_err() && took >= FILE_STALLS, "{took:?}");
     }
 
     #[tokio::test]

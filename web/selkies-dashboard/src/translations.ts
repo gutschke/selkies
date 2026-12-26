@@ -449,6 +449,7 @@ const en: Dictionary = {
     uploads: {
         uploadingFile: "Uploading {fileName}...",
         uploadingFileProgress: "Uploading {fileName}: {progress}%",
+        deliveringFile: "Handing {fileName} to the virtual machine...",
         uploadSuccessFile: "Successfully uploaded {fileName}",
         uploadFailedFile: "Failed to upload {fileName}: {errorMessage}",
     },
@@ -981,6 +982,7 @@ const es: Dictionary = {
     uploads: {
         uploadingFile: "Subiendo {fileName}...",
         uploadingFileProgress: "Subiendo {fileName}: {progress}%",
+        deliveringFile: "Entregando {fileName} a la máquina virtual...",
         uploadSuccessFile: "{fileName} subido correctamente",
         uploadFailedFile: "Error al subir {fileName}: {errorMessage}",
     },
@@ -1513,6 +1515,7 @@ const zh_cn: Dictionary = {
     uploads: {
         uploadingFile: "正在上传 {fileName}...",
         uploadingFileProgress: "正在上传 {fileName}：{progress}%",
+        deliveringFile: "正在将 {fileName} 传入虚拟机...",
         uploadSuccessFile: "{fileName} 上传成功",
         uploadFailedFile: "上传 {fileName} 失败：{errorMessage}",
     },
@@ -2045,6 +2048,7 @@ const zh_tw: Dictionary = {
     uploads: {
         uploadingFile: "上傳中 {fileName}...",
         uploadingFileProgress: "上傳中 {fileName}：{progress}%",
+        deliveringFile: "正在將 {fileName} 傳入虛擬機器...",
         uploadSuccessFile: "{fileName} 上傳成功",
         uploadFailedFile: "上傳 {fileName} 失敗：{errorMessage}",
     },
@@ -2577,6 +2581,7 @@ const hi: Dictionary = {
     uploads: {
         uploadingFile: "{fileName} अपलोड हो रही है...",
         uploadingFileProgress: "{fileName} अपलोड हो रही है: {progress}%",
+        deliveringFile: "{fileName} वर्चुअल मशीन को दी जा रही है...",
         uploadSuccessFile: "{fileName} सफलतापूर्वक अपलोड हुई",
         uploadFailedFile: "{fileName} अपलोड विफल: {errorMessage}",
     },
@@ -3109,6 +3114,7 @@ const pt: Dictionary = {
     uploads: {
         uploadingFile: "Enviando {fileName}...",
         uploadingFileProgress: "Enviando {fileName}: {progress}%",
+        deliveringFile: "Entregando {fileName} à máquina virtual...",
         uploadSuccessFile: "{fileName} enviado com sucesso",
         uploadFailedFile: "Falha ao enviar {fileName}: {errorMessage}",
     },
@@ -3641,6 +3647,7 @@ const fr: Dictionary = {
     uploads: {
         uploadingFile: "Envoi de {fileName}...",
         uploadingFileProgress: "Envoi de {fileName} : {progress}%",
+        deliveringFile: "Transmission de {fileName} à la machine virtuelle...",
         uploadSuccessFile: "{fileName} envoyé avec succès",
         uploadFailedFile: "Échec de l'envoi de {fileName} : {errorMessage}",
     },
@@ -4174,6 +4181,7 @@ const ru: Dictionary = {
     uploads: {
         uploadingFile: "Отправка {fileName}...",
         uploadingFileProgress: "Отправка {fileName}: {progress}%",
+        deliveringFile: "Передача {fileName} в виртуальную машину...",
         uploadSuccessFile: "{fileName} успешно отправлен",
         uploadFailedFile: "Не удалось отправить {fileName}: {errorMessage}",
     },
@@ -4708,6 +4716,7 @@ const de: Dictionary = {
     uploads: {
         uploadingFile: "{fileName} wird hochgeladen...",
         uploadingFileProgress: "{fileName} wird hochgeladen: {progress}%",
+        deliveringFile: "{fileName} wird an die virtuelle Maschine übergeben...",
         uploadSuccessFile: "{fileName} erfolgreich hochgeladen",
         uploadFailedFile: "Hochladen von {fileName} fehlgeschlagen: {errorMessage}",
     },
@@ -5240,6 +5249,7 @@ const tr: Dictionary = {
     uploads: {
         uploadingFile: "{fileName} yükleniyor...",
         uploadingFileProgress: "{fileName} yükleniyor: %{progress}",
+        deliveringFile: "{fileName} sanal makineye aktarılıyor...",
         uploadSuccessFile: "{fileName} başarıyla yüklendi",
         uploadFailedFile: "{fileName} yüklenemedi: {errorMessage}",
     },
@@ -5772,6 +5782,7 @@ const it: Dictionary = {
     uploads: {
         uploadingFile: "Caricamento di {fileName}...",
         uploadingFileProgress: "Caricamento di {fileName}: {progress}%",
+        deliveringFile: "Consegna di {fileName} alla macchina virtuale...",
         uploadSuccessFile: "{fileName} caricato con successo",
         uploadFailedFile: "Caricamento di {fileName} non riuscito: {errorMessage}",
     },
@@ -6304,6 +6315,7 @@ const nl: Dictionary = {
     uploads: {
         uploadingFile: "{fileName} wordt geüpload...",
         uploadingFileProgress: "{fileName} wordt geüpload: {progress}%",
+        deliveringFile: "{fileName} wordt aan de virtuele machine overgedragen...",
         uploadSuccessFile: "{fileName} is geüpload",
         uploadFailedFile: "Uploaden van {fileName} mislukt: {errorMessage}",
     },
@@ -6839,6 +6851,7 @@ const ar: Dictionary = {
     uploads: {
         uploadingFile: "جارٍ رفع {fileName}...",
         uploadingFileProgress: "جارٍ رفع {fileName}: {progress}%",
+        deliveringFile: "جارٍ تسليم {fileName} إلى الجهاز الافتراضي...",
         uploadSuccessFile: "تم رفع {fileName} بنجاح",
         uploadFailedFile: "فشل رفع {fileName}: {errorMessage}",
     },
@@ -7376,6 +7389,7 @@ const ko: Dictionary = {
     uploads: {
         uploadingFile: "{fileName} 업로드 중...",
         uploadingFileProgress: "{fileName} 업로드 중: {progress}%",
+        deliveringFile: "{fileName} 파일을 가상 머신에 전달하는 중...",
         uploadSuccessFile: "{fileName} 업로드 완료",
         uploadFailedFile: "{fileName} 업로드 실패: {errorMessage}",
     },
@@ -7908,6 +7922,7 @@ const ja: Dictionary = {
     uploads: {
         uploadingFile: "{fileName} をアップロード中...",
         uploadingFileProgress: "{fileName} をアップロード中: {progress}%",
+        deliveringFile: "{fileName} を仮想マシンに渡しています...",
         uploadSuccessFile: "{fileName} のアップロードが完了しました",
         uploadFailedFile: "{fileName} のアップロードに失敗しました: {errorMessage}",
     },
@@ -8440,6 +8455,7 @@ const vi: Dictionary = {
     uploads: {
         uploadingFile: "Đang tải lên {fileName}...",
         uploadingFileProgress: "Đang tải lên {fileName}: {progress}%",
+        deliveringFile: "Đang chuyển {fileName} vào máy ảo...",
         uploadSuccessFile: "Đã tải lên {fileName} thành công",
         uploadFailedFile: "Tải lên {fileName} thất bại: {errorMessage}",
     },
@@ -8972,6 +8988,7 @@ const th: Dictionary = {
     uploads: {
         uploadingFile: "กำลังอัปโหลด {fileName}...",
         uploadingFileProgress: "กำลังอัปโหลด {fileName}: {progress}%",
+        deliveringFile: "กำลังส่ง {fileName} ไปยังเครื่องเสมือน...",
         uploadSuccessFile: "อัปโหลด {fileName} สำเร็จ",
         uploadFailedFile: "อัปโหลด {fileName} ล้มเหลว: {errorMessage}",
     },
@@ -9504,6 +9521,7 @@ const fil: Dictionary = {
     uploads: {
         uploadingFile: "Ina-upload ang {fileName}...",
         uploadingFileProgress: "Ina-upload ang {fileName}: {progress}%",
+        deliveringFile: "Ibinibigay ang {fileName} sa virtual machine...",
         uploadSuccessFile: "Matagumpay na na-upload ang {fileName}",
         uploadFailedFile: "Nabigong i-upload ang {fileName}: {errorMessage}",
     },
@@ -10036,6 +10054,7 @@ const da: Dictionary = {
     uploads: {
         uploadingFile: "Uploader {fileName}...",
         uploadingFileProgress: "Uploader {fileName}: {progress}%",
+        deliveringFile: "Overdrager {fileName} til den virtuelle maskine...",
         uploadSuccessFile: "{fileName} blev uploadet",
         uploadFailedFile: "Upload af {fileName} mislykkedes: {errorMessage}",
     },

@@ -111,8 +111,9 @@ and `<target type='virtio' name='com.redhat.spice.0'/>`.
   crosses between the page and the guest, and `--no-clipboard` turns it off.
 - **Files:** what is uploaded in the page, or dropped on it, goes to the guest's
   download folder; on Linux a dropped folder arrives as one. The page reports
-  an upload as done once the guest has it, and says why where the guest does
-  not take it. On its way it is in a private folder under
+  an upload as done once the guest has it, however long that takes, and says
+  why where the guest does not take it. It gives up on a guest that takes
+  nothing in for five minutes. On its way it is in a private folder under
   `~/.local/state/selkies/vm-uploads`, which needs room for the largest file.
   With `SELKIES_FILE_MANAGER_PATH` it is in that folder, and is kept there.
   `SELKIES_FILE_TRANSFERS=none` turns uploads off. The agent cannot send a file
