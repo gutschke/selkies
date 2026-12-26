@@ -1778,6 +1778,9 @@ mod tests {
     #[derive(Default)]
     struct Mutter {
         typed: String,
+        /// The keysym of each key pressed, as the keyboard's keymap reads it at its layout: a
+        /// dead key types no text, so only this shows it.
+        syms: Vec<u32>,
         sets: Vec<(Option<String>, u32)>,
         /// How many keymap changes have been carried out, the keyboard asked for added.
         carried: usize,
@@ -1857,11 +1860,21 @@ mod tests {
 
     impl FakeMutter {
         fn start(keymap: &str, layout: u32) -> Self {
+            Self::started(keymap, layout, true)
+        }
+
+        /// Mutter 46 to 49 as 46.2 behaves (measured): no `SetKeymap`, and no modifiers or
+        /// layout reported to an EIS client.
+        fn start_46(keymap: &str) -> Self {
+            Self::started(keymap, 0, false)
+        }
+
+        fn started(keymap: &str, layout: u32, reports: bool) -> Self {
             let (server, client) = UnixStream::pair().unwrap();
             let seen = Arc::new(Mutex::new(Mutter::default()));
             let (ctl, rx) = mpsc::channel();
             let (base, out) = (keymap.to_string(), seen.clone());
-            std::thread::spawn(move || fake_mutter(server, base, layout, out, rx));
+            std::thread::spawn(move || fake_mutter(server, base, layout, reports, out, rx));
             Self {
                 seen,
                 ctl,
@@ -1903,6 +1916,13 @@ mod tests {
                 .expect("injector binds the keyboard")
         }
 
+        /// An injector with no `SetKeymap` to call, as on Mutter 46 to 49.
+        fn injector_without_setter(&mut self) -> EiInjector {
+            let fd = self.client.take().unwrap();
+            EiInjector::spawn_tuned(fd, None, IDLE_RESET, PATIENCE, KEYMAP_RETRY)
+                .expect("injector binds the keyboard")
+        }
+
         /// Switch the keyboard to `keymap` on `layout`, as a user switching layouts does, and
         /// return once the new keyboard is on the socket: the worker reads it before whatever
         /// it is sent next.
@@ -1931,6 +1951,16 @@ mod tests {
             self.seen.lock().unwrap().typed.clone()
         }
 
+        /// Wait for the keyboards to have pressed `want`, keysym by keysym; what they pressed.
+        fn wait_syms(&self, want: &[u32]) -> Vec<u32> {
+            let deadline = std::time::Instant::now() + PATIENCE;
+            let syms = || self.seen.lock().unwrap().syms.clone();
+            while syms() != want && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            syms()
+        }
+
         fn sets(&self) -> Vec<(Option<String>, u32)> {
             self.seen.lock().unwrap().sets.clone()
         }
@@ -1950,6 +1980,7 @@ mod tests {
         sock: UnixStream,
         mut base: String,
         mut layout: u32,
+        reports: bool,
         seen: Arc<Mutex<Mutter>>,
         ctl: mpsc::Receiver<Ctl>,
     ) {
@@ -1991,7 +2022,7 @@ mod tests {
                 },
             );
             device.resumed();
-            if let Some(kbd) = device.interface::<eis::Keyboard>() {
+            if let Some(kbd) = device.interface::<eis::Keyboard>().filter(|_| reports) {
                 handle.with_next_serial(|serial| kbd.modifiers(serial, 0, 0, 0, layout));
             }
             let _ = handle.flush();
@@ -2087,6 +2118,7 @@ mod tests {
                             continue;
                         }
                         let changed = if press {
+                            out.syms.push(state.key_get_one_sym(code).raw());
                             let text = state.key_get_utf8(code);
                             if !text.chars().any(char::is_control) {
                                 out.typed.push_str(&text);
@@ -2096,6 +2128,7 @@ mod tests {
                             state.update_key(code, xkb::KeyDirection::Up)
                         };
                         if changed != 0
+                            && reports
                             && let Some(kbd) = device.interface::<eis::Keyboard>()
                         {
                             let mods = |c| state.serialize_mods(c);
@@ -2290,6 +2323,62 @@ mod tests {
         let injector = mutter.injector();
         injector.type_text("a b");
         assert_eq!(mutter.wait_typed("a b"), "a b");
+    }
+
+    /// On a Mutter without `SetKeymap` (46 to 49), text is typed on the layout's own keys, and
+    /// a character it has no key for through a dead key and its base letter, as a person on
+    /// that layout types it: on French, é on its own key, ê and Ê as the circumflex and e or E,
+    /// and É as the acute on AltGr and E.
+    #[test]
+    fn without_set_keymap_text_is_typed_on_the_layouts_own_and_dead_keys() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("fr"));
+        let injector = mutter.injector_without_setter();
+        injector.type_text("pépêpÊpÉp");
+        let want = [
+            0x70, 0xe9, 0x70, 0xfe52, 0x65, 0x70, 0xfe52, 0xffe1, 0x45, 0x70, 0xfe03, 0xfe51,
+            0xffe1, 0x45, 0x70,
+        ];
+        assert_eq!(mutter.wait_syms(&want), want);
+    }
+
+    /// On German, é, ê, and É go through the acute and circumflex dead keys.
+    #[test]
+    fn without_set_keymap_german_accents_are_typed_through_dead_keys() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("de"));
+        let injector = mutter.injector_without_setter();
+        injector.type_text("éêÉ");
+        let want = [0xfe51, 0x65, 0xfe52, 0x65, 0xfe51, 0xffe1, 0x45];
+        assert_eq!(mutter.wait_syms(&want), want);
+    }
+
+    /// What neither a key of the layout nor a dead key spells is left out, the rest typed: Ç on
+    /// French, which has no cedilla dead key, and é on US, which has no dead keys.
+    #[test]
+    fn without_set_keymap_what_no_key_spells_is_left_out() {
+        for layout in ["fr", "us"] {
+            let mut mutter = FakeMutter::start_46(&rmlvo(layout));
+            let injector = mutter.injector_without_setter();
+            injector.type_text(if layout == "fr" { "pÇp" } else { "pép" });
+            assert_eq!(mutter.wait_syms(&[0x70, 0x70]), [0x70, 0x70], "{layout}");
+        }
+    }
+
+    /// A modifier the user holds would change what a dead key or its letter types, so nothing
+    /// is planned under it, and it is still held after.
+    #[test]
+    fn without_set_keymap_no_dead_key_is_typed_under_a_held_modifier() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("fr"));
+        let injector = mutter.injector_without_setter();
+        injector.key(50, None, true);
+        injector.type_text("ê");
+        injector.key(26, None, true);
+        injector.key(26, None, false);
+        injector.key(50, None, false);
+        injector.type_text("p");
+        assert_eq!(
+            mutter.wait_syms(&[0xffe1, 0x45, 0x70]),
+            [0xffe1, 0x45, 0x70]
+        );
     }
 
     /// Text comes out as sent whatever the user has locked or holds: Caps Lock does not raise
