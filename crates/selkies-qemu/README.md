@@ -134,6 +134,10 @@ has the SPICE agent and the drivers for the agent's port and the display.
   later resize it needs `vgpusrv.exe` and `viogpuap.exe` from `viogpudo` on the
   driver ISO, in one folder, and `vgpusrv.exe -i` run there as an administrator.
 
+On macOS nothing has to be installed, and there is no agent, so no clipboard and
+no uploads. From a browser on a Mac, `SELKIES_MAC_CMD_AS_CTRL=false` leaves the
+Command key what it is.
+
 With `qemu-vdagent` (`-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`),
 the profile's `SELKIES_CLIPBOARD_CRLF` keeps the CRLF line ends of text copied
 on Windows, which a Windows guest needs; for a Linux guest set it to `false`.
