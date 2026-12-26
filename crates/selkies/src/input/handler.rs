@@ -28,7 +28,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
-use pixelflux::wayland::keymap::SeatKeymap;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
@@ -1665,14 +1664,7 @@ impl Dispatcher {
             let seat = seat.clone();
             let physical = self.cfg.physical_keys;
             move || {
-                let keymap = if physical {
-                    SeatKeymap {
-                        text: seat.get_xkb_keymap_string().map_err(|e| e.to_string())?,
-                        ..SeatKeymap::default()
-                    }
-                } else {
-                    seat.get_seat_keymap().map_err(|e| e.to_string())?
-                };
+                let keymap = seat.get_seat_keymap().map_err(|e| e.to_string())?;
                 let owner = WaylandKeymapOwner::for_seat(seat, &keymap, &carried);
                 if physical {
                     owner.map(WaylandKeymapOwner::physical)

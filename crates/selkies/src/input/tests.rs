@@ -3007,11 +3007,11 @@ async fn a_key_held_across_a_host_layout_switch_is_released_where_it_was_pressed
     h.disconnect().await;
 }
 
-/// With physical keys on, keys passing to a host are placed in the seat's own keymap and go to
-/// the host on those keys: `!` is Shift and the key of 1, as on a US keyboard, whatever the
-/// host's layout reads there.
+/// With physical keys on, keys passing to a host are placed in the host's own keymap, with
+/// nothing bound there: `!` is the French key left of the right Shift, never Shift and the key
+/// that has it on the seat's US keymap.
 #[tokio::test]
-async fn with_physical_keys_a_hosts_keys_are_the_ones_the_seats_keymap_places() {
+async fn with_physical_keys_a_hosts_keys_are_placed_in_the_hosts_keymap() {
     let seat = Arc::new(FakeSeat::host("fr"));
     seat.set_text(&keymap_text("us"));
     let cfg = InputConfig {
@@ -3023,7 +3023,7 @@ async fn with_physical_keys_a_hosts_keys_are_the_ones_the_seats_keymap_places() 
     set_topology(&h, false);
     h.start_tasks();
     send(&h, &["kd,33", "ku,33"], A).await;
-    assert_eq!(seat_presses(&seat), [50, 10]);
+    assert_eq!(seat_presses(&seat), [61]);
     h.disconnect().await;
 }
 
