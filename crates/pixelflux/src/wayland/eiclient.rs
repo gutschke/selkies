@@ -52,7 +52,7 @@ use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use reis::handshake::ei_handshake_blocking;
 use smithay::input::keyboard::xkb;
 
-use crate::dead_keys::dead_key_keysyms;
+use crate::dead_keys::{dead_key_keysyms, spacing_accent_keysyms};
 use crate::wayland::eikeymap::TextKeymap;
 use crate::wayland::keymap::{KeymapPolicy, compile_keymap, keysym_for_char};
 use crate::wayland::wlclient::wake_pipe;
@@ -373,8 +373,14 @@ type OwnKeys = Arc<Mutex<Option<(TextKeymap, u32)>>>;
 /// Whether `ch` has a key of its own on `layout`, or the dead key and letter that spell it.
 fn spelled(keymap: &TextKeymap, layout: u32, ch: char) -> bool {
     let sym = keysym_for_char(ch);
-    (sym != 0 && keymap.key(sym, layout).is_some())
-        || dead_key_keysyms(ch, |sym| keymap.key(sym, layout).is_some()).is_some()
+    (sym != 0 && keymap.key(sym, layout).is_some()) || dead_pair(keymap, layout, ch).is_some()
+}
+
+/// The dead key and the key after it that spell `ch` on `layout`: a dead key and its letter, or
+/// a spacing accent's dead key twice.
+fn dead_pair(keymap: &TextKeymap, layout: u32, ch: char) -> Option<[u32; 2]> {
+    let resolves = |sym| keymap.key(sym, layout).is_some();
+    dead_key_keysyms(ch, resolves).or_else(|| spacing_accent_keysyms(ch, resolves))
 }
 
 /// A keymap to set, `None` for the user's own, on a layout, the call's number, and where to
@@ -1386,7 +1392,7 @@ impl Worker {
             return false;
         };
         let layout = self.layout;
-        let Some(syms) = dead_key_keysyms(ch, |sym| keymap.key(sym, layout).is_some()) else {
+        let Some(syms) = dead_pair(keymap, layout, ch) else {
             return false;
         };
         let keys: Vec<_> = syms
@@ -2476,6 +2482,19 @@ mod tests {
         assert_eq!(mutter.wait_syms(&want), want);
     }
 
+    /// A spacing accent the layout has only as a dead key is that dead key twice, as X's Compose
+    /// table spells it: the browser sends the accent as the preview of a dead key the user
+    /// pressed, then a BackSpace, which would take the character before if the accent were left
+    /// out (measured on German, Chromium and Firefox).
+    #[test]
+    fn without_set_keymap_a_spacing_accent_is_its_dead_key_twice() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("de"));
+        let injector = mutter.injector_without_setter();
+        injector.type_text("p´p");
+        let want = [0x70, 0xfe51, 0xfe51, 0x70];
+        assert_eq!(mutter.wait_syms(&want), want);
+    }
+
     /// What neither a key of the layout nor a dead key spells is left out, the rest typed: Ç on
     /// French, which has no cedilla dead key, and é on US, which has no dead keys.
     #[test]
@@ -2494,7 +2513,7 @@ mod tests {
     fn without_set_keymap_only_text_the_layout_spells_is_taken() {
         let mut mutter = FakeMutter::start_46(&rmlvo("fr"));
         let injector = mutter.injector_without_setter();
-        assert!(injector.types_on_its_keys("pêÉ"));
+        assert!(injector.types_on_its_keys("pêÉ´"));
         assert!(!injector.types_on_its_keys("pÇ"));
         assert!(!injector.types_on_its_keys("🤷"));
         injector.key(50, Some(0xffe1), true);

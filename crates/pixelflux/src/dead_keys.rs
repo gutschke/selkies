@@ -58,6 +58,27 @@ pub fn dead_key_keysyms(ch: char, resolves: impl Fn(u32) -> bool) -> Option<[u32
     keys.iter().all(|k| resolves(*k)).then_some(keys)
 }
 
+/// The keys that spell the spacing accent `ch` (´ ¨ ¸ ¯ ˘ ˙ ° ˝ ˇ ˛): its dead key twice, as X's
+/// Compose table has it. A browser on a layout with dead keys sends such an accent as the preview
+/// of the dead key pressed, then a BackSpace, which takes the character before it where the accent
+/// is not typed. None where `resolves` misses the dead key, or `ch` is no spacing accent.
+pub(crate) fn spacing_accent_keysyms(ch: char, resolves: impl Fn(u32) -> bool) -> Option<[u32; 2]> {
+    let dead = match ch {
+        '´' => 0xFE51,
+        '¨' => 0xFE57,
+        '¸' => 0xFE5B,
+        '¯' => 0xFE54,
+        '˘' => 0xFE55,
+        '˙' => 0xFE56,
+        '°' => 0xFE58,
+        '˝' => 0xFE59,
+        'ˇ' => 0xFE5A,
+        '˛' => 0xFE5C,
+        _ => return None,
+    };
+    resolves(dead).then_some([dead, dead])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +111,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A spacing accent is its dead key twice, and only where the layout has that dead key.
+    #[test]
+    fn a_spacing_accent_is_its_dead_key_twice() {
+        let any = |_| true;
+        assert_eq!(spacing_accent_keysyms('´', any), Some([0xFE51, 0xFE51]));
+        assert_eq!(spacing_accent_keysyms('¨', any), Some([0xFE57, 0xFE57]));
+        assert_eq!(spacing_accent_keysyms('¸', any), Some([0xFE5B, 0xFE5B]));
+        assert_eq!(spacing_accent_keysyms('ˇ', any), Some([0xFE5A, 0xFE5A]));
+        assert_eq!(spacing_accent_keysyms('°', any), Some([0xFE58, 0xFE58]));
+        assert_eq!(spacing_accent_keysyms('´', |k| k != 0xFE51), None);
+        assert_eq!(spacing_accent_keysyms('^', any), None);
+        assert_eq!(dead_key_keysyms('´', any), None);
     }
 }
