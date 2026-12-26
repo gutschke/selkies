@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
+use pixelflux::wayland::keymap::SeatKeymap;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
@@ -289,6 +290,9 @@ pub(crate) struct State {
     pub wl_motion: Option<u64>,
     pub wl_keymap_owner: Option<WaylandKeymapOwner>,
     pub wl_keymap_stale: bool,
+    /// The seat's [`WaylandSeat::keymap_generation`] the owner was built at: a host whose
+    /// keymap or layout moved since makes the owner stale.
+    pub wl_keymap_generation: u64,
     pub wl_keymap_retry_at: Option<Instant>,
     pub wl_typer_retry_at: Option<Instant>,
     /// Last client `keyboardLayout` hint seen on either transport.
@@ -353,6 +357,7 @@ impl State {
             wl_motion: None,
             wl_keymap_owner: None,
             wl_keymap_stale: false,
+            wl_keymap_generation: 0,
             wl_keymap_retry_at: None,
             wl_typer_retry_at: None,
             client_kb_layout: None,
@@ -892,7 +897,10 @@ impl Dispatcher {
     /// consulted for them. A modifier-held Unicode
     /// keysym normally goes through the seat so the app sees the chord, but under a nested app
     /// compositor, which never resolves seat-overlay keysyms, the text is typed plain rather
-    /// than vanishing.
+    /// than vanishing. Keys that pass to a host which reads them through its own keymap
+    /// ([`WaylandKeymapOwner::on_host`]) are placed in that keymap alone; a character it has
+    /// no key for goes to the buffer whatever the topology, and a chord on one is left out,
+    /// since typed as text it would lose its modifiers.
     async fn keyboard_worker_step(self: &Arc<Self>) {
         let mut buffer = String::new();
         loop {
@@ -1015,10 +1023,12 @@ impl Dispatcher {
                     (0xA0..=0xFF).contains(&keysym) || keysym == 0x20AC || is_unicode_plane(keysym);
                 let native = self.native_inject();
                 let separate = self.has_separate_app_compositor();
+                let on_host = !is_modifier(keysym) && self.keys_on_host().await;
                 {
                     let mut st = self.state.lock();
                     if unicode_fallback
                         && !native
+                        && !on_host
                         && (st.active_modifiers.is_empty() || separate)
                         && let Some(ch) = char::from_u32(printable_codepoint(keysym))
                     {
@@ -1032,17 +1042,22 @@ impl Dispatcher {
                     buffer.pop();
                     return;
                 }
-                if !unicode_fallback && !native && !is_modifier(keysym) {
-                    let chorded_cyrillic =
-                        { self.state.lock().action_held() } && cyrillic_to_qwerty(keysym).is_some();
+                if (on_host || (!unicode_fallback && !native)) && !is_modifier(keysym) {
+                    let chorded = self.state.lock().action_held();
+                    let chorded_cyrillic = chorded && cyrillic_to_qwerty(keysym).is_some();
                     if !chorded_cyrillic && let Some(ch) = keysym_to_character(keysym) {
                         let resolves = self.ensure_wayland_keymap_owner().await
-                            && self
-                                .state
-                                .lock()
-                                .wl_keymap_owner
-                                .as_ref()
-                                .is_some_and(|o| o.resolves(keysym));
+                            && self.state.lock().wl_keymap_owner.as_ref().is_some_and(|o| {
+                                if on_host && chorded {
+                                    o.resolves_chord(keysym)
+                                } else {
+                                    o.resolves(keysym)
+                                }
+                            });
+                        if !resolves && on_host && chorded {
+                            debug!(target: "input", "the host's layout has no key for chorded keysym {keysym:#x}; left out");
+                            return;
+                        }
                         if !resolves {
                             buffer.push(ch);
                             Self::route_key_as_text(&mut self.state.lock(), keysym);
@@ -1121,7 +1136,7 @@ impl Dispatcher {
                 }
             }
             KeyItem::CoEnd(text) => {
-                if self.native_inject() {
+                if self.native_inject() && !self.keys_on_host().await {
                     // One keymap swap binds every missing keysym; per-character is the fallback.
                     let mut typed = false;
                     if self.ensure_wayland_keymap_owner().await {
@@ -1595,19 +1610,37 @@ impl Dispatcher {
         }
     }
 
-    /// Get or build the keymap owner; a stale one (base layout changed) is rebuilt the same
-    /// way, adopting the keys it holds down and the overlay binds the compositor keeps spliced
-    /// on the new base. Reading the compositor keymap blocks and compiling
-    /// it costs milliseconds, so both run off the runtime; after that, press and release are
+    /// Whether keys pass to a host that reads them through its own keymap
+    /// ([`WaylandKeymapOwner::on_host`]): there a character its layout lacks goes as text, since
+    /// no key of it can be bound.
+    async fn keys_on_host(&self) -> bool {
+        self.ensure_wayland_keymap_owner().await
+            && self
+                .state
+                .lock()
+                .wl_keymap_owner
+                .as_ref()
+                .is_some_and(WaylandKeymapOwner::on_host)
+    }
+
+    /// Get or build the keymap owner; a stale one (base layout changed, or the host's keymap or
+    /// layout, [`WaylandSeat::keymap_generation`]) is rebuilt the same way, adopting the keys it
+    /// holds down and the overlay binds the compositor keeps spliced on the new base. Reading the
+    /// compositor keymap blocks and compiling it costs milliseconds, so both run off the
+    /// runtime; after that, press and release are
     /// dictionary work plus channel sends. False while a failed build backs off (callers fall
     /// to the next injection rung) or there is no seat.
     pub(crate) async fn ensure_wayland_keymap_owner(&self) -> bool {
         let Some(seat) = self.seat.clone() else {
             return false;
         };
+        let generation = seat.keymap_generation();
         {
             let st = self.state.lock();
-            if st.wl_keymap_owner.is_some() && !st.wl_keymap_stale {
+            if st.wl_keymap_owner.is_some()
+                && !st.wl_keymap_stale
+                && st.wl_keymap_generation == generation
+            {
                 return true;
             }
             if st.wl_keymap_retry_at.is_some_and(|at| Instant::now() < at) {
@@ -1617,7 +1650,10 @@ impl Dispatcher {
         let _guard = self.wl_keymap_owner_lock.lock().await;
         let carried = {
             let st = self.state.lock();
-            if st.wl_keymap_owner.is_some() && !st.wl_keymap_stale {
+            if st.wl_keymap_owner.is_some()
+                && !st.wl_keymap_stale
+                && st.wl_keymap_generation == generation
+            {
                 return true;
             }
             st.wl_keymap_owner
@@ -1629,8 +1665,15 @@ impl Dispatcher {
             let seat = seat.clone();
             let physical = self.cfg.physical_keys;
             move || {
-                let text = seat.get_xkb_keymap_string().map_err(|e| e.to_string())?;
-                let owner = WaylandKeymapOwner::with_overlay(seat, &text, &carried);
+                let keymap = if physical {
+                    SeatKeymap {
+                        text: seat.get_xkb_keymap_string().map_err(|e| e.to_string())?,
+                        ..SeatKeymap::default()
+                    }
+                } else {
+                    seat.get_seat_keymap().map_err(|e| e.to_string())?
+                };
+                let owner = WaylandKeymapOwner::for_seat(seat, &keymap, &carried);
                 if physical {
                     owner.map(WaylandKeymapOwner::physical)
                 } else {
@@ -1650,6 +1693,7 @@ impl Dispatcher {
                     carried.map(|n| format!(", {n} held keys carried")).unwrap_or_default());
                 st.wl_keymap_owner = Some(owner);
                 st.wl_keymap_stale = false;
+                st.wl_keymap_generation = generation;
                 true
             }
             Ok(Err(e)) => {
