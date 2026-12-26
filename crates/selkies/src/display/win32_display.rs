@@ -628,7 +628,7 @@ pub(super) fn fit_second_display(second: Option<(i32, i32)>, refresh: Option<f64
         None => super::sudovda_device::remove_second(),
     };
     if changed
-        && VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire)
+        && primary_is_kept()
         && let Err(error) = keep_virtual_primary()
     {
         warn!(target: "display", "The page's virtual monitor is not the primary display: {error}");
@@ -645,7 +645,7 @@ pub fn leave_clone_topology() -> bool {
     match selkies_display_agent::win::extend_topology() {
         Ok(()) => {
             debug!(target: "display", "Windows display topology left duplicate mode for an extended layout.");
-            if VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire)
+            if primary_is_kept()
                 && let Err(error) = keep_virtual_primary()
             {
                 warn!(target: "display", "The page's virtual monitor is not the primary display: {error}");
@@ -784,19 +784,28 @@ pub fn make_primary(name: &str, save: bool) -> Result<(), String> {
     use selkies_display_agent::win::{default_state_path, make_primary};
     let keeper = KEEPER.lock();
     let state = default_state_path()?;
+    // Where every other monitor is of this server's making too, there is no layout of the user's.
+    let made = |output: &Output| {
+        same_device_name(&output.name, name) || super::sudovda_device::owns(&output.name)
+    };
+    let save = save && !outputs().iter().all(made);
     if make_primary(name, save.then_some(state.as_path()))? {
         info!(target: "display", "Virtual monitor {name} is the primary display.");
         if save && layout_saved() {
             VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
-            start_keeper(&keeper);
         }
     }
+    // Also where it was the primary already and nothing is saved, as on a computer without a monitor
+    // of its own: the second page's monitor can take that from it.
+    start_keeper(&keeper);
     Ok(())
 }
 
 /// Restore the physical layout snapshotted by [`ensure_virtual_primary`] after the last client
-/// leaves, and take the monitor made for this server away.
+/// leaves, and take the monitor made for this server away, in one turn: the keeper would make that
+/// one the primary display again.
 pub fn restore_virtual_primary() {
+    let _turn = KEEPER.lock();
     restore_saved_layout(true);
     super::sudovda_device::remove();
 }
@@ -830,6 +839,12 @@ fn restore_saved_layout(wait: bool) {
     LAYOUT_HOLD.lock().take();
 }
 
+/// Whether the primary display is this server's to look after: the user's layout is saved for the
+/// time a page has a virtual monitor, or SudoVDA made the page's.
+fn primary_is_kept() -> bool {
+    VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire) || super::sudovda_device::has_primary()
+}
+
 /// Start [`keep_layout`] where it does not run.
 fn start_keeper(running: &Cell<bool>) {
     if !running.replace(true) {
@@ -848,7 +863,7 @@ fn keep_layout() {
             continue;
         }
         let running = KEEPER.lock();
-        if VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire) {
+        if primary_is_kept() {
             let kept = keep_virtual_primary();
             if let Err(error) = &kept
                 && !refused
