@@ -69,6 +69,8 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 );
                 controls.set_error(None);
                 controls.set_trouble(None);
+                // The last server's word on it, and this one gave none yet.
+                controls.key_numbers.store(false, Ordering::Relaxed);
                 // Open before the start is told, so what its caller sends at once is taken. The
                 // encodings go first, with a request for every pixel.
                 controls.outbox.open();
@@ -292,7 +294,10 @@ fn tell(controls: &Controls, peer: &Peer, event: Event) {
             }
         }
         Event::SizeRefused(why) => println!("[VNC] The server refused the size: {why}"),
-        Event::TakesKeyNumbers => peer.key_numbers.store(true, Ordering::Relaxed),
+        Event::TakesKeyNumbers => {
+            peer.key_numbers.store(true, Ordering::Relaxed);
+            controls.key_numbers.store(true, Ordering::Relaxed);
+        }
         Event::Fence(answer) => {
             for message in [answer.map(Outbound::Fence), peer.has_fences()] {
                 message.map(|message| controls.outbox.push(message));
