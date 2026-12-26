@@ -481,6 +481,42 @@ fn a_latin1_key_the_layout_lacks_is_released_on_its_overlay_key() {
     assert_eq!(injected, vec![(kc, 1), (kc, 0)]);
 }
 
+/// AltGr, and a character behind it, go down on the keys a keyboard has for them: a virtual
+/// machine reads the key, and knows no other. An option's own AltGr stays, and so does a right
+/// Alt that is Compose with Shift.
+#[tokio::test]
+async fn altgr_characters_go_down_on_keys_a_keyboard_has() {
+    const LEVEL3: u32 = 92;
+    const RIGHT_ALT: u32 = 108;
+    const CAPS_LOCK: u32 = 66;
+    for (layout, options, altgr, character, key) in [
+        ("de", "", RIGHT_ALT, '@', 24),
+        ("de", "", RIGHT_ALT, '€', 26),
+        ("fr", "", RIGHT_ALT, '€', 26),
+        ("se", "", RIGHT_ALT, '$', 13),
+        ("de", "lv3:caps_switch", CAPS_LOCK, '@', 24),
+        ("de", "lv3:ralt_switch_multikey", LEVEL3, '@', 24),
+    ] {
+        let text = pixelflux::wayland::keymap::compile_rmlvo("", "", layout, "", options)
+            .expect("the xkb data files are in the sandbox");
+        let seat = Arc::new(FakeSeat::new(&text));
+        let (h, _rec) = wayland(seat.clone(), false);
+        assert!(h.ensure_wayland_keymap_owner().await);
+        h.start_tasks();
+        let (down, up) = (
+            format!("kd,{}", u32::from(character)),
+            format!("ku,{}", u32::from(character)),
+        );
+        send(&h, &["kd,65027", &down, &up, "ku,65027"], None).await;
+        assert_eq!(
+            seat.injected(),
+            [(altgr, 1), (key, 1), (key, 0), (altgr, 0)],
+            "{character} on {layout} {options}"
+        );
+        h.disconnect().await;
+    }
+}
+
 /// Held keys survive a Wayland base-layout change.
 #[tokio::test]
 async fn held_keys_survive_a_base_layout_change() {
