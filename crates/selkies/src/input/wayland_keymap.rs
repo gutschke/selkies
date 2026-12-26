@@ -311,6 +311,12 @@ impl WaylandKeymapOwner {
         self.map.contains_key(&keysym) || self.elsewhere.contains_key(&keysym)
     }
 
+    /// Whether [`Self::press`] has keys for this keysym: those [`Self::resolves`] finds, and
+    /// under [`Self::physical`] also those [`Self::physical_places`] finds.
+    pub fn presses(&self, keysym: u32) -> bool {
+        self.resolves(keysym) || (self.us.is_some() && !self.physical_places(keysym).is_empty())
+    }
+
     /// Whether the keymap is a host's that keys pass through to, where nothing is bound.
     pub fn on_host(&self) -> bool {
         self.host

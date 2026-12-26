@@ -3027,6 +3027,30 @@ async fn with_physical_keys_a_hosts_keys_are_placed_in_the_hosts_keymap() {
     h.disconnect().await;
 }
 
+/// With physical keys on, a character the host's layout has no key for is typed on the keys
+/// that make it on a keyboard, never as text: a Hangul syllable on the keys it is composed of,
+/// a Cyrillic letter on the key it shares with a Latin one.
+#[tokio::test]
+async fn with_physical_keys_a_character_a_hosts_layout_lacks_goes_on_the_keys_that_make_it() {
+    let seat = Arc::new(FakeSeat::host("fr"));
+    seat.set_text(&keymap_text("us"));
+    *seat.host_text.lock().unwrap() = Some(Vec::new());
+    let cfg = InputConfig {
+        is_wayland: true,
+        physical_keys: true,
+        ..Default::default()
+    };
+    let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+    set_topology(&h, false);
+    h.start_tasks();
+    send(&h, &["kd,16831836", "ku,16831836"], A).await;
+    assert_eq!(seat_presses(&seat), [42, 45, 39], "한 is G, K and S");
+    send(&h, &["kd,1734", "ku,1734"], A).await;
+    assert_eq!(seat_presses(&seat), [24], "ф is the French A key");
+    assert_eq!(*seat.host_text.lock().unwrap(), Some(Vec::new()));
+    h.disconnect().await;
+}
+
 /// With physical keys on, the host's keymap is left as the user set it: text goes the other
 /// ways, never to the host's keymap.
 #[tokio::test]

@@ -1049,6 +1049,8 @@ impl Dispatcher {
                             && self.state.lock().wl_keymap_owner.as_ref().is_some_and(|o| {
                                 if on_host && chorded {
                                     o.resolves_chord(keysym)
+                                } else if on_host {
+                                    o.presses(keysym)
                                 } else {
                                     o.resolves(keysym)
                                 }
