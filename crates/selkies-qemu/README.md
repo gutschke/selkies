@@ -117,10 +117,22 @@ and `<target type='virtio' name='com.redhat.spice.0'/>`.
   `~/.local/state/selkies/vm-uploads`, which needs room for the largest file.
   With `SELKIES_FILE_MANAGER_PATH` it is in that folder, and is kept there.
   `SELKIES_FILE_TRANSFERS=none` turns uploads off. The agent cannot send a file
-  to the page, and a server in a process of its own (`--attach`) has no uploads
-  to the guest.
+  to the page: files copied in the guest do not cross, and as neither agent
+  tells of them, the page cannot say so. A server in a process of its own
+  (`--attach`) has no uploads to the guest.
 - **Pointer:** with `--consoles 2` it goes through the agent. Before anyone logs
   in, and with one screen, it stays with `usb-tablet`.
+
+On Windows, install `virtio-win-guest-tools.exe` from the virtio-win project: it
+has the SPICE agent and the drivers for the agent's port and the display.
+
+- Uploads land on the desktop of whoever is signed in, or in their download
+  folder, as the agent's version has it, a folder's files side by side. A name
+  too long for the agent, which takes 259 characters with the folder it is in,
+  is cut before its extension.
+- Windows takes the page's size when the display driver starts. To follow a
+  later resize it needs `vgpusrv.exe` and `viogpuap.exe` from `viogpudo` on the
+  driver ISO, in one folder, and `vgpusrv.exe -i` run there as an administrator.
 
 With `qemu-vdagent` (`-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`),
 the profile's `SELKIES_CLIPBOARD_CRLF` keeps the CRLF line ends of text copied
