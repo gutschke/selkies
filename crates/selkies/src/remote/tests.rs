@@ -551,6 +551,25 @@ async fn a_page_that_was_there_first_shows_the_machine_once_it_is_up() {
     assert_eq!(peer.hears(), [Said::Size(800, 600)]);
 }
 
+/// The first time is at once, for who mended the password; a flood of them is a few.
+#[test]
+fn a_machine_that_refused_is_asked_again_with_growing_pauses() {
+    let (machine, begun) = (Machine::default(), Instant::now());
+    let second = |n| begun + Duration::from_secs(n);
+    let asked = |from: u64, to: u64| -> Vec<u64> {
+        let each = from..to;
+        each.filter(|n| machine.may_ask(second(*n))).collect()
+    };
+    assert_eq!(asked(0, 100), [0, 3, 9, 21, 45, 93]);
+    assert_eq!(asked(100, 1200), [189, 381, 681, 981]);
+    assert!(asked(1200, 1201).is_empty());
+    assert_eq!(
+        asked(1581, 1590),
+        [1581, 1584],
+        "a while later it begins anew"
+    );
+}
+
 /// A login the machine refused is told to the pages by its kind, and goes out again when one of them
 /// asks, not with a page that opens or comes back to its tab.
 #[tokio::test(flavor = "multi_thread")]
