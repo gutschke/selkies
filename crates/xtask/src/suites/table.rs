@@ -837,6 +837,7 @@ pub static SUITES: &[Suite] = &[
             "encoderpref",
             "fullcolor",
             "unplugged",
+            "size",
         ],
         name: None,
     },
