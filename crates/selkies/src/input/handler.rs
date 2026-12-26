@@ -1666,8 +1666,16 @@ impl Dispatcher {
             let seat = seat.clone();
             let physical = self.cfg.physical_keys;
             move || {
-                let keymap = seat.get_seat_keymap().map_err(|e| e.to_string())?;
-                let owner = WaylandKeymapOwner::for_seat(seat, &keymap, &carried);
+                #[cfg(target_os = "linux")]
+                let owner = {
+                    let keymap = seat.get_seat_keymap().map_err(|e| e.to_string())?;
+                    WaylandKeymapOwner::for_seat(seat, &keymap, &carried)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let owner = {
+                    let text = seat.get_xkb_keymap_string().map_err(|e| e.to_string())?;
+                    WaylandKeymapOwner::with_overlay(seat, &text, &carried)
+                };
                 if physical {
                     owner.map(WaylandKeymapOwner::physical)
                 } else {
