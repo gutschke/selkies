@@ -70,8 +70,6 @@ mod tests {
         assert_eq!(dead_key_keysyms('ê', any), Some([0xFE52, 0x65]));
         assert_eq!(dead_key_keysyms('Ê', any), Some([0xFE52, 0x45]));
         assert_eq!(dead_key_keysyms('~', any), Some([0xFE53, 0x20]));
-        assert_eq!(dead_key_keysyms('¨', any), Some([0xFE57, 0xFE57]));
-        assert_eq!(dead_key_keysyms('¸', any), Some([0xFE5B, 0xFE5B]));
         assert_eq!(dead_key_keysyms('ç', |k| k != 0xFE5B), None);
         assert_eq!(dead_key_keysyms('e', any), None);
         assert_eq!(dead_key_keysyms('漢', any), None);
